@@ -106,6 +106,8 @@ If a client still reports that its connection was invalidated, look at the serve
 - `unknown_token`, `replay_window_over`, and `replay_no_successor` mean the client presented a token the server no longer accepts. This happens after the token file was removed or the passphrase changed, or when the client retries after more than 5 minutes.
 - `expired` means the server still has the token but the client did not refresh for 90 days.
 - `replay_unavailable` means the server could not derive its retry key, so retries cannot be answered. Check the startup log.
+- `replay_chain_advanced` means a client retried with a token whose replacement has itself already been used, so the client holds a newer token. It is refused on purpose and is harmless unless it repeats.
+- `internal_error` means the server could not generate random bytes, and `client_gone` that the client was revoked while its request was in flight. Both fail the request and change nothing.
 - `client_mismatch` and `client_auth_failed` mean the token or client ID does not belong to that client, or the client was revoked or pruned.
 
 At startup the server warns if it finds registered clients but no refresh tokens, or cannot decrypt the token file. Every connected client must then authorize again.

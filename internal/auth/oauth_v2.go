@@ -178,14 +178,21 @@ func (rt *refreshToken) retired(now time.Time) bool {
 }
 
 // purgeRetiredLocked drops superseded tokens whose replay window has passed.
-// The caller must hold s.mu. It runs on load and on every persist rather than
-// on read paths, so listing connections never changes state.
-func (s *Server) purgeRetiredLocked(now time.Time) {
+// The caller must hold s.mu. It returns how many it dropped. It runs on load,
+// on every persist, when a valid refresh token is presented, and from
+// PruneStale -- never on read paths, so listing connections never changes
+// state. A server that sees no refreshes and no prune keeps retired entries
+// (and their nonces) in memory and on disk until the next of those, but they
+// are never accepted: see retired.
+func (s *Server) purgeRetiredLocked(now time.Time) int {
+	n := 0
 	for hash, rt := range s.refreshTokens {
 		if rt.retired(now) {
 			delete(s.refreshTokens, hash)
+			n++
 		}
 	}
+	return n
 }
 
 type Server struct {
@@ -1423,6 +1430,11 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		pair.refresh = deriveSuccessor(s.successorKey, rawRefresh, old.Nonce)
 	}
 
+	// Forget other tokens whose window is over (in memory; the next persist
+	// writes it). old is already held, so the replay path below still sees it
+	// and reports replay_window_over rather than unknown_token.
+	s.purgeRetiredLocked(time.Now())
+
 	if old.superseded() {
 		// A retry of a refresh that already succeeded: the client most likely
 		// never got the response, or raced itself. Answer it with the same
@@ -1470,10 +1482,12 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 // pair.refresh is its derived successor. It succeeds only if the replay window
 // is open and the successor still exists (a revoked client or a purged
 // successor ends the chain). It returns a fresh access token -- access tokens
-// are memory-only and cheap -- with the same refresh token as the first time,
-// and does not touch the refresh-token map, so nothing needs persisting: the
-// successor was written when the token was first redeemed. The result is the
-// outcome label for logRefresh.
+// are memory-only and cheap -- with the same refresh token as the first time.
+// The map is unchanged apart from the successor's LastUsedAt, which is saved
+// best-effort (a failed write is logged, never returned to the client). A
+// replay is refused if the successor has itself been redeemed: the client
+// already holds a newer token, and answering would let a copied old token walk
+// the chain one hop per window. The result is the outcome label for logRefresh.
 func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refreshToken, pair tokenPair) string {
 	now := time.Now()
 	reject := func(outcome string) string {
@@ -1488,13 +1502,20 @@ func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refr
 		return reject("replay_window_over")
 	}
 	next, ok := s.refreshTokens[hashToken(pair.refresh)]
-	if !ok || next.ClientID != c.ID || now.After(next.ExpiresAt) || next.retired(now) {
+	if !ok || next.ClientID != c.ID || now.After(next.ExpiresAt) {
 		return reject("replay_no_successor")
+	}
+	if next.superseded() {
+		return reject("replay_chain_advanced")
 	}
 	next.LastUsedAt = now // a replay is a use
 	s.mintAccessTokenLocked(pair.access, c.ID, old.Scope)
+	persistErr := s.persistRefreshTokensLocked()
 	scope := old.Scope
 	s.mu.Unlock()
+	if persistErr != nil {
+		log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort, as for a first redemption
+	}
 	writeTokenResponse(w, pair, scope)
 	return "replayed"
 }

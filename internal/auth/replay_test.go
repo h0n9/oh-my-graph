@@ -1,10 +1,8 @@
 package auth
 
 import (
-	"bytes"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 )
@@ -127,20 +125,26 @@ func TestReplayAfterRevokeIsRejected(t *testing.T) {
 	}
 }
 
-// A -> B, then B -> C. A retry of A still returns B, and B (still inside its
-// own window) still returns C: the chain resolves without forking.
-func TestReplayChain(t *testing.T) {
+// A -> B, then B -> C. While B is current a retry of A still returns B; once
+// B has been redeemed, a retry of A is refused (the client holds C), but B
+// itself still replays to C. A copied old token cannot walk the chain.
+func TestReplayChainStopsOnceSuccessorAdvanced(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, a := connectedClient(t, srv, ts)
 
 	_, r1 := refreshRequest(t, srv, owner, a)
 	b := tokenField(t, r1, "refresh_token")
-	_, r2 := refreshRequest(t, srv, owner, b)
-	c := tokenField(t, r2, "refresh_token")
 
 	status, again := refreshRequest(t, srv, owner, a)
 	if status != http.StatusOK || tokenField(t, again, "refresh_token") != b {
-		t.Fatalf("replay of A: %d %v, want 200 and B", status, again)
+		t.Fatalf("replay of A while B is current: %d %v, want 200 and B", status, again)
+	}
+
+	_, r2 := refreshRequest(t, srv, owner, b)
+	c := tokenField(t, r2, "refresh_token")
+
+	if status, _ := refreshRequest(t, srv, owner, a); status != http.StatusBadRequest {
+		t.Fatalf("replay of A after B advanced: status %d, want 400", status)
 	}
 	status, again = refreshRequest(t, srv, owner, b)
 	if status != http.StatusOK || tokenField(t, again, "refresh_token") != c {
@@ -276,26 +280,46 @@ func TestReplayRejectedWhenSuccessorExpired(t *testing.T) {
 	}
 }
 
-// A replay changes nothing that needs saving: the token file must be untouched.
-func TestReplayDoesNotWriteTokenFile(t *testing.T) {
+// A replay is a use: it persists the successor's LastUsedAt, so a restart
+// does not see an older time.
+func TestReplayPersistsLastUsed(t *testing.T) {
 	cfg := testConfig(t.TempDir(), "pw")
 	srv, ts := newTestHTTPServerWithConfig(t, cfg)
 	owner, refresh := connectedClient(t, srv, ts)
 	refreshRequest(t, srv, owner, refresh)
 
-	before, err := os.ReadFile(cfg.RefreshTokensFile)
-	if err != nil {
+	// Pretend the successor was last used long ago, then replay.
+	old := time.Now().Add(-time.Hour)
+	srv.mu.Lock()
+	for _, rt := range srv.refreshTokens {
+		if !rt.superseded() {
+			rt.LastUsedAt = old
+		}
+	}
+	srv.mu.Unlock()
+	// Put the old time on disk too, so only the replay's own save can fix it.
+	if err := srv.persistRefreshTokens(); err != nil {
 		t.Fatal(err)
 	}
+
 	if status, _ := refreshRequest(t, srv, owner, refresh); status != http.StatusOK {
 		t.Fatalf("replay: status %d", status)
 	}
-	after, err := os.ReadFile(cfg.RefreshTokensFile)
-	if err != nil {
-		t.Fatal(err)
+
+	restarted := NewServer(cfg)
+	restarted.mu.Lock()
+	defer restarted.mu.Unlock()
+	var found bool
+	for _, rt := range restarted.refreshTokens {
+		if rt.superseded() {
+			continue
+		}
+		found = true
+		if !rt.LastUsedAt.After(old.Add(time.Minute)) {
+			t.Fatalf("LastUsedAt after restart = %v, want the replay time", rt.LastUsedAt)
+		}
 	}
-	// Every write re-encrypts under a fresh random nonce, so equal bytes mean no write.
-	if !bytes.Equal(before, after) {
-		t.Fatal("replay rewrote the token file")
+	if !found {
+		t.Fatal("no current token after restart")
 	}
 }

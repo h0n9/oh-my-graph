@@ -128,3 +128,53 @@ func TestLoadKeepsSupersededInsideWindowAndDropsRetired(t *testing.T) {
 		t.Fatal("retired token was loaded")
 	}
 }
+
+// PruneStale drops retired tokens on an otherwise idle server and saves that
+// even when no client is pruned; tokens inside their window stay.
+func TestPruneStalePurgesRetiredTokens(t *testing.T) {
+	s := newBareServer(t)
+	now := time.Now()
+	addClient(s, "c1", "Claude", now)
+	addRefresh(s, "current", "c1", now, now, now.Add(time.Hour))
+	addRefresh(s, "recent", "c1", now, now, now.Add(time.Hour))
+	addRefresh(s, "retired", "c1", now, now, now.Add(time.Hour))
+	setSuperseded(s, "recent", now.Add(-time.Minute))
+	setSuperseded(s, "retired", now.Add(-2*replayGrace))
+
+	n, err := s.PruneStale()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("pruned %d clients, want 0", n)
+	}
+	if hasRefresh(s, "retired") {
+		t.Fatal("PruneStale kept a token whose replay window is over")
+	}
+	if !hasRefresh(s, "current") || !hasRefresh(s, "recent") {
+		t.Fatal("PruneStale purged a current token or one inside its window")
+	}
+}
+
+// With a token file, a purge-only PruneStale reaches the disk: a restart does
+// not bring the retired token back.
+func TestPruneStalePersistsPurgeOnly(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	s := NewServer(cfg)
+	now := time.Now()
+	addClient(s, "c1", "Claude", now)
+	addRefresh(s, "current", "c1", now, now, now.Add(time.Hour))
+	addRefresh(s, "retired", "c1", now, now, now.Add(time.Hour))
+	// Write both to disk while neither is retired yet.
+	if err := s.persistRefreshTokens(); err != nil {
+		t.Fatal(err)
+	}
+	setSuperseded(s, "retired", now.Add(-2*replayGrace))
+	if _, err := s.PruneStale(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewServer(cfg)
+	if hasRefresh(restarted, "retired") || !hasRefresh(restarted, "current") {
+		t.Fatal("restart did not reflect the purge-only prune")
+	}
+}

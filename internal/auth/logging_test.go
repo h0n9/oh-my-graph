@@ -28,7 +28,10 @@ func TestRefreshOutcomesAreLogged(t *testing.T) {
 	buf := captureLog(t)
 
 	// Order matters: "retry" needs "first use" to have happened, and "window
-	// over" ages the token the earlier cases already redeemed.
+	// over" ages the token the earlier cases already redeemed. It goes last
+	// because rejecting a retired token also purges it (a later request would
+	// log unknown_token).
+	key := srv.successorKey
 	cases := []struct {
 		name    string
 		client  string
@@ -40,7 +43,6 @@ func TestRefreshOutcomesAreLogged(t *testing.T) {
 		{"retry", owner, refresh, nil, "outcome=replayed"},
 		{"unknown", owner, "no-such-token", nil, "outcome=unknown_token"},
 		{"wrong client", intruder, refresh, nil, "outcome=client_mismatch"},
-		{"window over", owner, refresh, func() { supersedeAt(srv, refresh, time.Now().Add(-replayGrace-time.Second)) }, "outcome=replay_window_over"},
 		{"unknown client", "nobody", refresh, nil, "outcome=client_auth_failed"},
 		{"successor gone", owner, refresh, func() {
 			supersedeAt(srv, refresh, time.Now())
@@ -57,6 +59,12 @@ func TestRefreshOutcomesAreLogged(t *testing.T) {
 			srv.successorKey = nil
 			srv.mu.Unlock()
 		}, "outcome=replay_unavailable"},
+		{"window over", owner, refresh, func() {
+			srv.mu.Lock()
+			srv.successorKey = key
+			srv.mu.Unlock()
+			supersedeAt(srv, refresh, time.Now().Add(-replayGrace-time.Second))
+		}, "outcome=replay_window_over"},
 	}
 	for _, c := range cases {
 		if c.prepare != nil {

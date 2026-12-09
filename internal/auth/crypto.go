@@ -118,7 +118,8 @@ func deriveSuccessorKey(encKey []byte) ([]byte, error) {
 // refresh token. Without the key it is indistinguishable from a random token.
 //
 // The nonce lives only in the predecessor's own entry and disappears when that
-// entry is purged (on the next save or load after its replay window ends). That bounds the derivation: holding the key and an old raw
+// entry is purged (on the next save, load, refresh or prune after its replay
+// window ends). That bounds the derivation: holding the key and an old raw
 // token is not enough to compute the chain forward to the current token,
 // because the nonces needed for that are gone.
 func deriveSuccessor(key []byte, predecessor, nonce string) string {

@@ -194,11 +194,13 @@ func (s *Server) RevokeClient(id string) error {
 // or refresh token, no pending authorization code, and neither registered nor
 // last seen at /authorize within pruneGrace (so a client mid-authorization is
 // never removed). It returns how many were removed, persisting only if any
-// were.
+// were. It also drops superseded refresh tokens whose replay window is over,
+// and persists for that alone if needed.
 func (s *Server) PruneStale() (int, error) {
 	now := time.Now()
 
 	s.mu.Lock()
+	purged := s.purgeRetiredLocked(now) // idle servers never persist otherwise
 	live := make(map[string]bool)
 	for _, at := range s.tokens {
 		if !now.After(at.ExpiresAt) {
@@ -237,7 +239,7 @@ func (s *Server) PruneStale() (int, error) {
 	}
 	s.mu.Unlock()
 
-	if len(stale) == 0 {
+	if len(stale) == 0 && purged == 0 {
 		return 0, nil
 	}
 	return len(stale), s.persistAll()
