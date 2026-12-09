@@ -370,9 +370,20 @@ func (s *Server) persistRefreshTokens() error {
 	if s.refreshTokensFile == "" {
 		return nil
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.persistRefreshTokensLocked()
+}
+
+// persistRefreshTokensLocked is persistRefreshTokens for a caller that already
+// holds s.mu. Token-issuing paths use it so the mutation and its write to disk
+// happen in one critical section: a concurrent request can then never observe
+// (and answer from) a token that is not on disk yet, and a restart can never
+// bring back a token that was already rotated away.
+func (s *Server) persistRefreshTokensLocked() error {
+	if s.refreshTokensFile == "" {
+		return nil
+	}
 
 	if s.encKey == nil {
 		// loadRefreshTokens couldn't establish a key (e.g. salt generation
@@ -1227,7 +1238,7 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 	}
 
 	log.Printf("oh-my-graph/auth: token authorization_code: success for client_id=%s", c.ID)
-	s.issueTokenPair(w, c.ID, ac.Scope, time.Time{}) // first grant: ConnectedAt = now
+	s.issueTokenPair(w, c.ID, ac.Scope) // first grant: ConnectedAt = now
 }
 
 func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
@@ -1238,65 +1249,95 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	rt := form.Get("refresh_token")
-	rtHash := hashToken(rt)
+	// Everything that can fail without touching state happens first: the new
+	// pair is generated before the lock, and the presented token is validated
+	// (client match included) before anything is changed. A rejected request
+	// must leave the presented token exactly as it was.
+	pair, err := newTokenPair()
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	rtHash := hashToken(form.Get("refresh_token"))
 	s.mu.Lock()
 	old, ok := s.refreshTokens[rtHash]
-	if ok {
-		delete(s.refreshTokens, rtHash) // rotate on every use per OAuth 2.1 guidance for public clients
-	}
-	s.mu.Unlock()
-
 	if !ok || old.ClientID != c.ID || time.Now().After(old.ExpiresAt) {
+		s.mu.Unlock()
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid, expired, or was issued to a different client")
 		return
 	}
 
 	// Carry the original connection time across rotation. Tokens persisted
 	// before ConnectedAt existed decode it as zero; fall back to the client's
-	// registration time rather than staying "unknown" forever.
+	// registration time rather than staying "unknown" forever. connectedAt is
+	// non-zero here (a zero value would be treated as a first grant and reset
+	// the original connection time).
 	connectedAt := old.ConnectedAt
 	if connectedAt.IsZero() {
 		connectedAt = c.CreatedAt
 	}
-	// connectedAt is non-zero here (a zero value would be treated as a first
-	// grant and reset the original connection time).
-	s.issueTokenPair(w, c.ID, old.Scope, connectedAt)
-}
-
-// issueTokenPair mints an access/refresh pair for clientID. connectedAt is the
-// time the client was originally authorized (carried across refresh rotation);
-// pass the zero time on a first grant to use now.
-func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string, connectedAt time.Time) {
-	access, err := randomToken(32)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	refresh, err := randomToken(32)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	s.mu.Lock()
-	// Re-check the client under the same lock as the insert: the caller
-	// authenticated it earlier in a separate critical section, so a revoke
-	// landing in between must not still mint (and persist) a fresh token pair.
-	if _, ok := s.clients[clientID]; !ok {
+	// Mint the successor before retiring the old token: if the client was
+	// revoked since it was authenticated, nothing has changed yet.
+	// Defensive: removeClientLocked deletes a client's refresh tokens under the
+	// same lock as its registration, so a token that matched above implies the
+	// client still exists and this should be unreachable.
+	if err := s.mintTokenPairLocked(pair, c.ID, old.Scope, connectedAt); err != nil {
 		s.mu.Unlock()
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client is not registered")
 		return
+	}
+	delete(s.refreshTokens, rtHash) // rotate on every use per OAuth 2.1 guidance for public clients
+	persistErr := s.persistRefreshTokensLocked()
+	scope := old.Scope
+	s.mu.Unlock()
+	if persistErr != nil {
+		log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort: never fail /token over disk errors
+	}
+
+	writeTokenResponse(w, pair, scope)
+}
+
+// tokenPair is a freshly generated access/refresh pair that has not been
+// stored yet.
+type tokenPair struct {
+	access, refresh string
+}
+
+// newTokenPair generates the random values for a new pair. It touches no
+// server state, so callers run it before taking s.mu and a failure here can
+// never leave a half-applied change behind.
+func newTokenPair() (tokenPair, error) {
+	access, err := randomToken(32)
+	if err != nil {
+		return tokenPair{}, err
+	}
+	refresh, err := randomToken(32)
+	if err != nil {
+		return tokenPair{}, err
+	}
+	return tokenPair{access: access, refresh: refresh}, nil
+}
+
+// mintTokenPairLocked stores pair for clientID. connectedAt is the time the
+// client was originally authorized (carried across refresh rotation); the zero
+// time means a first grant and uses now. The caller must hold s.mu. It fails,
+// storing nothing, if the client is no longer registered: callers authenticate
+// the client in an earlier critical section, so a revoke landing in between
+// must not still mint (and persist) a fresh token pair.
+func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, connectedAt time.Time) error {
+	if _, ok := s.clients[clientID]; !ok {
+		return errors.New("client is not registered")
 	}
 	now := time.Now()
 	if connectedAt.IsZero() {
 		connectedAt = now
 	}
-	s.tokens[access] = &accessToken{ClientID: clientID, Scope: scope, ExpiresAt: now.Add(accessTokenTTL)}
+	s.tokens[pair.access] = &accessToken{ClientID: clientID, Scope: scope, ExpiresAt: now.Add(accessTokenTTL)}
 	// Store the token hashed, not raw -- see hashToken's doc comment. Only
-	// this response body ever carries the raw value; from here on the
+	// the response body ever carries the raw value; from here on the
 	// server (memory and disk alike) only ever holds its SHA-256 digest.
-	s.refreshTokens[hashToken(refresh)] = &refreshToken{
+	s.refreshTokens[hashToken(pair.refresh)] = &refreshToken{
 		ClientID:    clientID,
 		Scope:       scope,
 		ExpiresAt:   now.Add(refreshTTL),
@@ -1304,25 +1345,53 @@ func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string, c
 		IssuedAt:    now,
 		LastUsedAt:  now, // the grant that minted this token is itself a use
 	}
-	s.mu.Unlock()
-	if err := s.persistRefreshTokens(); err != nil {
-		log.Printf("oh-my-graph/auth: token: %v", err) // best-effort: never fail /token over disk errors
+	return nil
+}
+
+// issueTokenPair mints an access/refresh pair for clientID on a first grant
+// (authorization code). The pair is stored and persisted in one critical
+// section.
+func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
+	pair, err := newTokenPair()
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
 	}
 
+	s.mu.Lock()
+	if err := s.mintTokenPairLocked(pair, clientID, scope, time.Time{}); err != nil {
+		s.mu.Unlock()
+		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client is not registered")
+		return
+	}
+	persistErr := s.persistRefreshTokensLocked()
+	s.mu.Unlock()
+	if persistErr != nil {
+		log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort: never fail /token over disk errors
+	}
+
+	writeTokenResponse(w, pair, scope)
+}
+
+func writeTokenResponse(w http.ResponseWriter, pair tokenPair, scope string) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token":  access,
+		"access_token":  pair.access,
 		"token_type":    "Bearer",
 		"expires_in":    int(accessTokenTTL.Seconds()),
-		"refresh_token": refresh,
+		"refresh_token": pair.refresh,
 		"scope":         scope,
 	})
 }
 
 // --- helpers ---
 
+// readRandom is the entropy source for randomToken. It is a variable only so
+// tests can make it fail; production never reassigns it.
+var readRandom = rand.Read
+
 func randomToken(nBytes int) (string, error) {
 	b := make([]byte, nBytes)
-	if _, err := rand.Read(b); err != nil {
+	if _, err := readRandom(b); err != nil {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
