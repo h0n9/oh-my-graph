@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,6 +30,7 @@ func TestRetired(t *testing.T) {
 		{"current token", time.Time{}, false},
 		{"just superseded", now, false},
 		{"inside the window", now.Add(-replayGrace + time.Second), false},
+		{"at the boundary", now.Add(-replayGrace), false},
 		{"past the window", now.Add(-replayGrace - time.Second), true},
 	}
 	for _, c := range cases {
@@ -67,7 +70,7 @@ func TestListConnectionsDoesNotPurge(t *testing.T) {
 
 	s.ListConnections()
 	if !hasRefresh(s, "old") {
-		t.Fatal("ListConnections purged a token; only load and persist may")
+		t.Fatal("ListConnections purged a token; load, persist and prune may")
 	}
 }
 
@@ -176,5 +179,34 @@ func TestPruneStalePersistsPurgeOnly(t *testing.T) {
 	restarted := NewServer(cfg)
 	if hasRefresh(restarted, "retired") || !hasRefresh(restarted, "current") {
 		t.Fatal("restart did not reflect the purge-only prune")
+	}
+	if _, err := os.Stat(cfg.ClientsFile); !os.IsNotExist(err) {
+		t.Fatalf("purge-only prune rewrote the client registry (stat err = %v)", err)
+	}
+}
+
+// If saving after a purge-only prune fails, the prune still succeeds: the
+// retired token is gone from memory, the failure is logged, and the page does
+// not report an error for something harmless.
+func TestPruneStaleSwallowsPurgeOnlySaveFailure(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	s := NewServer(cfg)
+	s.encKey = nil // makes every token save fail with errNoEncryptionKey
+	now := time.Now()
+	addClient(s, "c1", "Claude", now)
+	addRefresh(s, "current", "c1", now, now, now.Add(time.Hour))
+	addRefresh(s, "retired", "c1", now, now, now.Add(time.Hour))
+	setSuperseded(s, "retired", now.Add(-2*replayGrace))
+	buf := captureLog(t)
+
+	n, err := s.PruneStale()
+	if n != 0 || err != nil {
+		t.Fatalf("PruneStale = (%d, %v), want (0, nil)", n, err)
+	}
+	if hasRefresh(s, "retired") {
+		t.Fatal("retired token still present")
+	}
+	if !strings.Contains(buf.String(), "prune:") {
+		t.Fatalf("save failure not logged: %q", buf.String())
 	}
 }

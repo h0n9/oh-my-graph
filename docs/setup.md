@@ -98,21 +98,22 @@ To see which AI clients are connected and cut one off, open `/agents` in the web
 
 ### Token lifetimes and dropped connections
 
-Access tokens last 1 hour. Refresh tokens last 90 days from the last refresh and are replaced each time a client refreshes. If a client never receives the refresh response, for example because the host was waking up, it can retry with the same refresh token for 5 minutes and gets the same new token back. Refresh tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`.
+Access tokens last 1 hour. Refresh tokens last 90 days from the last refresh and are replaced each time a client refreshes. If a client never receives the refresh response, for example because the host was waking up, it can retry with the same refresh token for 5 minutes, as long as it has not used the new one yet, and gets the same new token back. The flip side is that a leaked refresh token also keeps working for those 5 minutes after the real client has used it. Refresh tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`.
 
 If a client still reports that its connection was invalidated, look at the server log. Each refresh logs one line, `refresh: client_id=… outcome=… token=… duration=…`:
 
-- `ok` and `replayed` are healthy. A slow `duration` points at a host that was asleep.
-- `unknown_token`, `replay_window_over`, and `replay_no_successor` mean the client presented a token the server no longer accepts. This happens after the token file was removed or the passphrase changed, or when the client retries after more than 5 minutes.
+- `ok` and `replayed` are healthy. A large `duration` points at a slow disk or lock contention, for example right after the host wakes.
+- `unknown_token`, `replay_window_over`, and `replay_no_successor` mean the client presented a token the server no longer accepts. This happens after the token file was removed or the passphrase changed, when the client retries after more than 5 minutes, or when its agent was revoked while the request was in flight.
 - `expired` means the server still has the token but the client did not refresh for 90 days.
 - `replay_unavailable` means the server could not derive its retry key, so retries cannot be answered. Check the startup log.
-- `replay_chain_advanced` means a client retried with a token whose replacement has itself already been used, so the client holds a newer token. It is refused on purpose and is harmless unless it repeats.
-- `internal_error` means the server could not generate random bytes, and `client_gone` that the client was revoked while its request was in flight. Both fail the request and change nothing.
-- `client_mismatch` and `client_auth_failed` mean the token or client ID does not belong to that client, or the client was revoked or pruned.
+- `replay_chain_advanced` means a client retried with a token whose replacement has itself already been used, so the client holds a newer token. It is refused on purpose. If it repeats, another party may hold an old token: revoke the agent on `/agents`.
+- `internal_error` means the server could not generate random bytes. `client_gone` should not happen; report it if you see it. Both fail the request and change nothing.
+- `client_mismatch` means the token was issued to a different client.
+- `client_auth_failed` means the client is unknown, was revoked or pruned, or sent a wrong secret.
 
 At startup the server warns if it finds registered clients but no refresh tokens, or cannot decrypt the token file. Every connected client must then authorize again.
 
-Rolling back to an older build is safe, but a token replaced just before the rollback stays valid until it expires.
+Rolling back to an older build is safe, but each client's previously used refresh token can become valid again until it is used or expires.
 
 Use a reverse proxy to terminate HTTPS and limit inbound access with firewall rules where possible. See [Deploy on Sprites](#deploy-on-sprites) for a worked example.
 

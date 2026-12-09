@@ -118,10 +118,12 @@ func deriveSuccessorKey(encKey []byte) ([]byte, error) {
 // refresh token. Without the key it is indistinguishable from a random token.
 //
 // The nonce lives only in the predecessor's own entry and disappears when that
-// entry is purged (on the next save, load, refresh or prune after its replay
-// window ends). That bounds the derivation: holding the key and an old raw
-// token is not enough to compute the chain forward to the current token,
-// because the nonces needed for that are gone.
+// entry is purged (on the next save or prune after its replay window ends,
+// or when the file is loaded). That bounds the derivation: holding the key
+// and an old raw token is not enough to compute the chain forward to the
+// current token, because the nonces needed for that are gone. (A token loaded
+// from a file written before nonces existed has an empty one, so its first
+// hop is computable from the key; later hops are not.)
 func deriveSuccessor(key []byte, predecessor, nonce string) string {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(predecessor))

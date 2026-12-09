@@ -1,8 +1,13 @@
 package auth
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -56,12 +61,19 @@ func TestReplayReturnsSameRefreshAndFreshAccess(t *testing.T) {
 	}
 }
 
-// The successor must differ from the predecessor and look like any other token.
-func TestSuccessorIsDerivedNotEchoed(t *testing.T) {
+// The successor is exactly the HMAC-derived value of the predecessor and its
+// stored nonce, and looks like any other token.
+func TestSuccessorIsDerivedFromPredecessorAndNonce(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, refresh := connectedClient(t, srv, ts)
+	srv.mu.Lock()
+	nonce := srv.refreshTokens[hashToken(refresh)].Nonce
+	srv.mu.Unlock()
 	_, body := refreshRequest(t, srv, owner, refresh)
 	next := tokenField(t, body, "refresh_token")
+	if want := deriveSuccessor(srv.successorKey, refresh, nonce); next != want {
+		t.Fatalf("successor = %q, want the derived %q", next, want)
+	}
 	if next == refresh {
 		t.Fatal("successor equals predecessor")
 	}
@@ -96,8 +108,8 @@ func TestReplayByWrongClientIsRejected(t *testing.T) {
 	}
 }
 
-// If the successor is gone (client revoked), the old token must not resurrect
-// a session.
+// If the successor is gone (removed or expired), the old token must not
+// resurrect a session.
 func TestReplayAfterSuccessorRemovedIsRejected(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, refresh := connectedClient(t, srv, ts)
@@ -120,8 +132,9 @@ func TestReplayAfterRevokeIsRejected(t *testing.T) {
 	if err := srv.RevokeClient(owner); err != nil {
 		t.Fatal(err)
 	}
-	if status, _ := refreshRequest(t, srv, owner, refresh); status == http.StatusOK {
-		t.Fatal("replay succeeded for a revoked client")
+	status, body := refreshRequest(t, srv, owner, refresh)
+	if status != http.StatusUnauthorized || body["error"] != "invalid_client" {
+		t.Fatalf("replay for a revoked client: %d %v, want 401 invalid_client", status, body)
 	}
 }
 
@@ -321,5 +334,125 @@ func TestReplayPersistsLastUsed(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no current token after restart")
+	}
+}
+
+// refreshBasic is refreshRequest for a confidential client that authenticates
+// with HTTP Basic.
+func refreshBasic(t *testing.T, srv *Server, clientID, secret, refresh string) (int, map[string]any) {
+	t.Helper()
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}}
+	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(clientID, secret)
+	rec := httptest.NewRecorder()
+	srv.handleToken(rec, req)
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	return rec.Code, body
+}
+
+// A confidential client authenticating with HTTP Basic gets the same rotation
+// and replay behaviour, and a wrong secret is refused without spending the
+// token.
+func TestReplayWithBasicAuthClient(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, refresh := connectedClient(t, srv, ts)
+	srv.mu.Lock()
+	srv.clients[owner].TokenEndpointAuthMethod = "client_secret_basic"
+	srv.clients[owner].Secret = "s3cret"
+	srv.mu.Unlock()
+
+	if status, _ := refreshBasic(t, srv, owner, "wrong", refresh); status != http.StatusUnauthorized {
+		t.Fatalf("wrong secret: status %d, want 401", status)
+	}
+	status, first := refreshBasic(t, srv, owner, "s3cret", refresh)
+	if status != http.StatusOK {
+		t.Fatalf("refresh: status %d", status)
+	}
+	status, again := refreshBasic(t, srv, owner, "s3cret", refresh)
+	if status != http.StatusOK || tokenField(t, again, "refresh_token") != tokenField(t, first, "refresh_token") {
+		t.Fatalf("replay: %d %v, want 200 and the same refresh token", status, again)
+	}
+}
+
+// A replay right after the first redemption barely moves LastUsedAt, so it
+// must not rewrite the token file: repeated retries cannot cause disk churn.
+func TestQuickReplayDoesNotRewriteTokenFile(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	srv, ts := newTestHTTPServerWithConfig(t, cfg)
+	owner, refresh := connectedClient(t, srv, ts)
+	refreshRequest(t, srv, owner, refresh)
+
+	before, err := os.ReadFile(cfg.RefreshTokensFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := refreshRequest(t, srv, owner, refresh); status != http.StatusOK {
+		t.Fatalf("replay: status %d", status)
+	}
+	after, err := os.ReadFile(cfg.RefreshTokensFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every write re-encrypts under a fresh random nonce, so equal bytes mean no
+	// write.
+	if !bytes.Equal(before, after) {
+		t.Fatal("a quick replay rewrote the token file")
+	}
+}
+
+// The throttle decision itself, pinned at the boundary.
+func TestReplayShouldSave(t *testing.T) {
+	now := time.Now()
+	for name, c := range map[string]struct {
+		age  time.Duration
+		want bool
+	}{
+		"just used":       {0, false},
+		"1ns short":       {replayPersistEvery - time.Nanosecond, false},
+		"exactly":         {replayPersistEvery, true},
+		"1ns past":        {replayPersistEvery + time.Nanosecond, true},
+		"much later":      {time.Hour, true},
+		"clock went back": {-time.Hour, false},
+	} {
+		if got := replayShouldSave(now.Add(-c.age), now); got != c.want {
+			t.Errorf("%s: replayShouldSave = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// A replay more than replayPersistEvery after the successor's last use
+// rewrites the token file.
+func TestReplayPersistsPastThrottleInterval(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	srv, ts := newTestHTTPServerWithConfig(t, cfg)
+	owner, refresh := connectedClient(t, srv, ts)
+	refreshRequest(t, srv, owner, refresh)
+
+	// Park the successor's LastUsedAt a hair beyond the interval, on disk too.
+	srv.mu.Lock()
+	for _, rt := range srv.refreshTokens {
+		if !rt.superseded() {
+			rt.LastUsedAt = time.Now().Add(-replayPersistEvery - 50*time.Millisecond)
+		}
+	}
+	srv.mu.Unlock()
+	if err := srv.persistRefreshTokens(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(cfg.RefreshTokensFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := refreshRequest(t, srv, owner, refresh); status != http.StatusOK {
+		t.Fatalf("replay: status %d", status)
+	}
+	after, err := os.ReadFile(cfg.RefreshTokensFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(before, after) {
+		t.Fatal("a replay past the throttle interval did not rewrite the token file")
 	}
 }
