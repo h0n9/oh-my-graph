@@ -29,6 +29,28 @@
 // leaked file or memory-only leak (core dump, swap, host-level inspection)
 // yields hashes, not directly usable credentials. See hashToken's doc
 // comment for why no salt/HMAC is needed here.
+//
+// Refresh tokens rotate on every use, but a used token is not forgotten at
+// once. A client whose refresh response was lost (a host cold-waking, a
+// timeout) or that raced itself retries with the token it already spent; if
+// that were rejected the client would write the whole connection off. So a
+// redeemed token is kept, marked superseded, for replayGrace, and a retry
+// inside that window gets the same successor again plus a fresh access token.
+//
+// To return the same successor without ever storing a raw refresh token, the
+// successor is derived rather than random: an HMAC of the redeemed token and
+// that token's own random nonce (refreshToken.Nonce), keyed from the token
+// file's encryption key (deriveSuccessor). On disk (encrypted) that adds only
+// the nonce and the SupersededAt time to each entry; after the window the
+// entry, and with it the nonce, is purged on the next load or save. A retry
+// after the window, from another client, or once the successor is gone is an
+// ordinary invalid_grant (a revoked client fails client authentication
+// first). Every refresh logs its outcome
+// (logRefresh), which is how to tell these cases apart.
+//
+// Downgrading to a build without this scheme reads superseded entries as
+// current ones: a token superseded shortly before the downgrade stays valid
+// until its own expiry.
 package auth
 
 import (

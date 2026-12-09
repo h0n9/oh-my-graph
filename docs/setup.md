@@ -96,6 +96,22 @@ This turns on a full OAuth 2.1 Authorization Code + PKCE flow with Dynamic Clien
 
 To see which AI clients are connected and cut one off, open `/agents` in the web UI. See [Manage connected agents](using-the-graph.md#manage-connected-agents).
 
+### Token lifetimes and dropped connections
+
+Access tokens last 1 hour. Refresh tokens last 90 days from the last refresh and are replaced each time a client refreshes. If a client never receives the refresh response, for example because the host was waking up, it can retry with the same refresh token for 5 minutes and gets the same new token back. Refresh tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`.
+
+If a client still reports that its connection was invalidated, look at the server log. Each refresh logs one line, `refresh: client_id=… outcome=… token=… duration=…`:
+
+- `ok` and `replayed` are healthy. A slow `duration` points at a host that was asleep.
+- `unknown_token`, `replay_window_over`, and `replay_no_successor` mean the client presented a token the server no longer accepts. This happens after the token file was removed or the passphrase changed, or when the client retries after more than 5 minutes.
+- `expired` means the server still has the token but the client did not refresh for 90 days.
+- `replay_unavailable` means the server could not derive its retry key, so retries cannot be answered. Check the startup log.
+- `client_mismatch` and `client_auth_failed` mean the token or client ID does not belong to that client, or the client was revoked or pruned.
+
+At startup the server warns if it finds registered clients but no refresh tokens, or cannot decrypt the token file. Every connected client must then authorize again.
+
+Rolling back to an older build is safe, but a token replaced just before the rollback stays valid until it expires.
+
 Use a reverse proxy to terminate HTTPS and limit inbound access with firewall rules where possible. See [Deploy on Sprites](#deploy-on-sprites) for a worked example.
 
 ## Deploy on Sprites
