@@ -3,9 +3,12 @@ package auth
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 )
@@ -64,8 +67,9 @@ func encryptBlob(key, aad, plaintext []byte) ([]byte, error) {
 // defense in depth so that a leaked persisted file or a memory-only leak
 // (core dump, swap, host-level inspection) yields only hashes, not directly
 // usable credentials. A plain unkeyed hash is sufficient here (no salt or
-// HMAC needed, unlike password hashing): refresh tokens are uniformly
-// random 256-bit values from randomToken(32), not low-entropy/guessable
+// HMAC needed, unlike password hashing): refresh tokens are 256-bit values
+// that look uniformly random to anyone without the server's keys -- either
+// from randomToken(32) or from deriveSuccessor -- not low-entropy/guessable
 // secrets, so neither dictionary nor rainbow-table attacks apply -- SHA-256
 // preimage resistance alone makes reversing the hash infeasible.
 func hashToken(token string) string {
@@ -91,4 +95,36 @@ func decryptBlob(key, aad, blob []byte) ([]byte, error) {
 	}
 	nonce, ciphertext := blob[:gcm.NonceSize()], blob[gcm.NonceSize():]
 	return gcm.Open(nil, nonce, ciphertext, aad)
+}
+
+// successorKeyLabel is the HKDF info string that domain-separates the successor
+// key from the AES-GCM file key it is derived from, so the one PBKDF2 output is
+// never used directly for two different primitives.
+const successorKeyLabel = "oh-my-graph/refresh-successor-key/v1"
+
+// deriveSuccessorKey derives, from the file encryption key, the key that
+// deriveSuccessor uses. Deriving it (instead of storing one) means it is
+// stable across restarts for as long as the encrypted token file can be read,
+// and it changes together with the owner passphrase, exactly like the file.
+func deriveSuccessorKey(encKey []byte) ([]byte, error) {
+	return hkdf.Key(sha256.New, encKey, nil, successorKeyLabel, 32)
+}
+
+// deriveSuccessor returns the refresh token that replaces predecessor: an
+// HMAC-SHA256 over the predecessor and that token's own random nonce,
+// base64url-encoded like randomToken(32). It is a pure function of its inputs,
+// so redeeming a refresh token again returns the very same successor, and only
+// SHA-256 digests ever need storing -- the server still never holds a raw
+// refresh token. Without the key it is indistinguishable from a random token.
+//
+// The nonce lives only in the predecessor's own entry and disappears when that
+// entry is purged (on the next save or load after its replay window ends). That bounds the derivation: holding the key and an old raw
+// token is not enough to compute the chain forward to the current token,
+// because the nonces needed for that are gone.
+func deriveSuccessor(key []byte, predecessor, nonce string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(predecessor))
+	mac.Write([]byte{0}) // separator: a raw token is base64url and never contains NUL
+	mac.Write([]byte(nonce))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }

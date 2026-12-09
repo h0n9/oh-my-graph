@@ -138,6 +138,12 @@ type refreshToken struct {
 	// counted as a live credential. Absent in older token files, which decode
 	// it as zero, so every loaded token is current and no format bump is needed.
 	SupersededAt time.Time
+
+	// Nonce is random per token and feeds deriveSuccessor when this token is
+	// redeemed, so a successor cannot be computed from the raw token alone. It
+	// lives only as long as this entry. Empty on tokens from older files, which
+	// simply derive with an empty nonce.
+	Nonce string
 }
 
 // superseded reports whether the token has been redeemed and replaced.
@@ -187,6 +193,12 @@ type Server struct {
 	// persistRefreshTokens without holding mu.
 	encKey  []byte
 	encSalt []byte
+
+	// successorKey keys deriveSuccessor. It is derived from encKey once in
+	// NewServer and never mutated afterward. With no token file (so no encKey)
+	// it is random, which is fine: refresh tokens then die with the process
+	// anyway, so a successor never has to be re-derived after a restart.
+	successorKey []byte
 }
 
 func NewServer(cfg Config) *Server {
@@ -207,6 +219,23 @@ func NewServer(cfg Config) *Server {
 	}
 	s.loadClients()
 	s.loadRefreshTokens()
+	switch {
+	case s.encKey != nil:
+		if key, err := deriveSuccessorKey(s.encKey); err != nil {
+			log.Printf("oh-my-graph/auth: successor key unavailable, refresh retries will not be answered: %v", err)
+		} else {
+			s.successorKey = key
+		}
+	default:
+		key := make([]byte, 32)
+		if _, err := readRandom(key); err != nil {
+			// Without a key, refreshes still work but hand out random
+			// successors, so a retried refresh cannot be answered.
+			log.Printf("oh-my-graph/auth: successor key unavailable, refresh retries will not be answered: %v", err)
+		} else {
+			s.successorKey = key
+		}
+	}
 	return s
 }
 
@@ -1300,12 +1329,28 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	rtHash := hashToken(form.Get("refresh_token"))
+	rawRefresh := form.Get("refresh_token")
+	rtHash := hashToken(rawRefresh)
 	s.mu.Lock()
 	old, ok := s.refreshTokens[rtHash]
 	if !ok || old.ClientID != c.ID || time.Now().After(old.ExpiresAt) {
 		s.mu.Unlock()
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid, expired, or was issued to a different client")
+		return
+	}
+
+	// The successor is a pure function of the presented token, so redeeming it
+	// twice yields the same refresh token. Without a key (see successorKey) it
+	// stays the random one from newTokenPair.
+	if s.successorKey != nil {
+		pair.refresh = deriveSuccessor(s.successorKey, rawRefresh, old.Nonce)
+	}
+
+	if old.superseded() {
+		// A retry of a refresh that already succeeded: the client most likely
+		// never got the response, or raced itself. Answer it with the same
+		// successor instead of failing, so the connection is not written off.
+		s.replayRefreshLocked(w, c, old, pair)
 		return
 	}
 
@@ -1328,7 +1373,9 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client is not registered")
 		return
 	}
-	delete(s.refreshTokens, rtHash) // rotate on every use per OAuth 2.1 guidance for public clients
+	// Rotate per OAuth 2.1 guidance for public clients, but keep the old token
+	// for replayGrace so a lost response can be retried (see replayGrace).
+	old.SupersededAt = time.Now()
 	persistErr := s.persistRefreshTokensLocked()
 	scope := old.Scope
 	s.mu.Unlock()
@@ -1339,10 +1386,34 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	writeTokenResponse(w, pair, scope)
 }
 
+// replayRefreshLocked answers a refresh with an already-superseded token. The
+// caller holds s.mu, which this releases before writing. old is that token and
+// pair.refresh is its derived successor. It succeeds only if the replay window
+// is open and the successor still exists (a revoked client or a purged
+// successor ends the chain). It returns a fresh access token -- access tokens
+// are memory-only and cheap -- with the same refresh token as the first time,
+// and does not touch the refresh-token map, so nothing needs persisting: the
+// successor was written when the token was first redeemed.
+func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refreshToken, pair tokenPair) {
+	now := time.Now()
+	next, ok := s.refreshTokens[hashToken(pair.refresh)]
+	if s.successorKey == nil || old.retired(now) || !ok || next.ClientID != c.ID || now.After(next.ExpiresAt) || next.retired(now) {
+		s.mu.Unlock()
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid, expired, or was issued to a different client")
+		return
+	}
+	next.LastUsedAt = now // a replay is a use
+	s.mintAccessTokenLocked(pair.access, c.ID, old.Scope)
+	scope := old.Scope
+	s.mu.Unlock()
+	writeTokenResponse(w, pair, scope)
+}
+
 // tokenPair is a freshly generated access/refresh pair that has not been
 // stored yet.
 type tokenPair struct {
 	access, refresh string
+	nonce           string // stored with the refresh token; see refreshToken.Nonce
 }
 
 // newTokenPair generates the random values for a new pair. It touches no
@@ -1357,7 +1428,11 @@ func newTokenPair() (tokenPair, error) {
 	if err != nil {
 		return tokenPair{}, err
 	}
-	return tokenPair{access: access, refresh: refresh}, nil
+	nonce, err := randomToken(16)
+	if err != nil {
+		return tokenPair{}, err
+	}
+	return tokenPair{access: access, refresh: refresh, nonce: nonce}, nil
 }
 
 // mintTokenPairLocked stores pair for clientID. connectedAt is the time the
@@ -1374,7 +1449,7 @@ func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, con
 	if connectedAt.IsZero() {
 		connectedAt = now
 	}
-	s.tokens[pair.access] = &accessToken{ClientID: clientID, Scope: scope, ExpiresAt: now.Add(accessTokenTTL)}
+	s.mintAccessTokenLocked(pair.access, clientID, scope)
 	// Store the token hashed, not raw -- see hashToken's doc comment. Only
 	// the response body ever carries the raw value; from here on the
 	// server (memory and disk alike) only ever holds its SHA-256 digest.
@@ -1385,8 +1460,14 @@ func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, con
 		ConnectedAt: connectedAt,
 		IssuedAt:    now,
 		LastUsedAt:  now, // the grant that minted this token is itself a use
+		Nonce:       pair.nonce,
 	}
 	return nil
+}
+
+// mintAccessTokenLocked stores a new access token. The caller must hold s.mu.
+func (s *Server) mintAccessTokenLocked(access, clientID, scope string) {
+	s.tokens[access] = &accessToken{ClientID: clientID, Scope: scope, ExpiresAt: time.Now().Add(accessTokenTTL)}
 }
 
 // issueTokenPair mints an access/refresh pair for clientID on a first grant

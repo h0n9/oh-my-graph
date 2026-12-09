@@ -11,20 +11,28 @@ import (
 	"time"
 )
 
-// onlyRefreshToken returns the single stored refresh token, failing if there
-// is not exactly one.
+// onlyRefreshToken returns the single current (not superseded) refresh token,
+// failing if there is not exactly one. Superseded tokens are kept briefly for
+// replay and are ignored here.
 func onlyRefreshToken(t *testing.T, srv *Server) (string, *refreshToken) {
 	t.Helper()
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	if len(srv.refreshTokens) != 1 {
-		t.Fatalf("expected exactly 1 refresh token, got %d", len(srv.refreshTokens))
-	}
+	var key string
+	var found *refreshToken
+	n := 0
 	for k, v := range srv.refreshTokens {
-		cp := *v
-		return k, &cp
+		if v.superseded() {
+			continue
+		}
+		n++
+		key, found = k, v
 	}
-	return "", nil
+	if n != 1 {
+		t.Fatalf("expected exactly 1 current refresh token, got %d", n)
+	}
+	cp := *found
+	return key, &cp
 }
 
 func refreshGrant(t *testing.T, baseURL, clientID, refresh string) {

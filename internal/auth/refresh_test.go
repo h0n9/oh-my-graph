@@ -98,9 +98,9 @@ func TestRefreshUnknownTokenChangesNothing(t *testing.T) {
 	}
 }
 
-// Guard (not specific to the commit that merged the critical sections): after a
-// restart right behind a refresh, the retired token is gone and the new one works.
-func TestRefreshRotationPersistedBeforeResponse(t *testing.T) {
+// After a restart right behind a refresh, the new token works and a retry of
+// the old one is still answered with the same successor (replay survives).
+func TestRefreshRotationAndReplaySurviveRestart(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(dir, "pw")
 	srv, ts := newTestHTTPServerWithConfig(t, cfg)
@@ -112,42 +112,48 @@ func TestRefreshRotationPersistedBeforeResponse(t *testing.T) {
 	}
 	newRefresh, _ := body["refresh_token"].(string)
 
-	// Simulate a restart: a new server reading the same files.
 	restarted := newTestServer(t, cfg)
-	if status, _ := refreshRequest(t, restarted, owner, refresh); status != http.StatusBadRequest {
-		t.Fatalf("retired token redeemable after restart: status %d", status)
+	status, body = refreshRequest(t, restarted, owner, refresh)
+	if status != http.StatusOK || body["refresh_token"] != newRefresh {
+		t.Fatalf("replay after restart: %d %v, want 200 with the same successor", status, body)
 	}
 	if status, body := refreshRequest(t, restarted, owner, newRefresh); status != http.StatusOK {
 		t.Fatalf("new token lost across restart: %d %v", status, body)
 	}
 }
 
-// Invariant guard: many refreshes with the same token, exactly one may win.
-func TestConcurrentRefreshWithSameTokenSingleWinner(t *testing.T) {
+// Many concurrent refreshes with the same token: the first rotates, the rest
+// are replays, and every caller gets the same successor.
+func TestConcurrentRefreshWithSameTokenAllGetSameSuccessor(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, refresh := connectedClient(t, srv, ts)
 
 	const n = 20
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	wins := 0
+	successors := map[string]int{}
+	failures := 0
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			// refreshRequest never calls t.Fatal, so it is safe off the test goroutine.
-			if status, _ := refreshRequest(t, srv, owner, refresh); status == http.StatusOK {
-				mu.Lock()
-				wins++
-				mu.Unlock()
+			status, body := refreshRequest(t, srv, owner, refresh)
+			mu.Lock()
+			defer mu.Unlock()
+			if status != http.StatusOK {
+				failures++
+				return
 			}
+			next, _ := body["refresh_token"].(string)
+			successors[next]++
 		}()
 	}
 	wg.Wait()
-	if wins != 1 {
-		t.Fatalf("%d concurrent refreshes succeeded, want exactly 1", wins)
+	if failures != 0 || len(successors) != 1 {
+		t.Fatalf("failures=%d distinct successors=%d, want 0 and 1", failures, len(successors))
 	}
-	if got := refreshTokenCount(srv); got != 1 {
-		t.Fatalf("refresh token count = %d, want 1", got)
+	if got := refreshTokenCount(srv); got != 2 {
+		t.Fatalf("refresh token count = %d, want 2 (superseded + successor)", got)
 	}
 }
