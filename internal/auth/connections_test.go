@@ -270,7 +270,7 @@ func TestRevokeClientRacingGrants(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s.issueTokenPair(httptest.NewRecorder(), "c1", "", time.Time{})
+			s.issueTokenPair(httptest.NewRecorder(), "c1", "")
 		}()
 	}
 	wg.Add(1)

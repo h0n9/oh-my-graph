@@ -2,6 +2,7 @@ package auth
 
 import (
 	"errors"
+	"log"
 	"sort"
 	"time"
 )
@@ -37,7 +38,7 @@ type Connection struct {
 	Name         string
 	RegisteredAt time.Time
 	ConnectedAt  time.Time // earliest original authorization among its tokens
-	ActiveTokens int       // refresh tokens that have not expired
+	ActiveTokens int       // current (not superseded) refresh tokens that have not expired
 	LastUsed     time.Time
 	// SessionExpiresAt is the latest refresh-token expiry among live tokens,
 	// i.e. when the client must re-authorize if it stops refreshing.
@@ -47,7 +48,7 @@ type Connection struct {
 
 // ListConnections returns one Connection per registered client, most recently
 // used first (never-used last), then by name and ID for a stable order. Tokens
-// whose client is no longer registered are ignored.
+// whose client is no longer registered, and superseded tokens, are ignored.
 func (s *Server) ListConnections() []Connection {
 	now := time.Now()
 
@@ -62,6 +63,11 @@ func (s *Server) ListConnections() []Connection {
 	}
 	aggs := make(map[string]*agg, len(s.clients))
 	for _, rt := range s.refreshTokens {
+		if rt.superseded() {
+			// Already replaced by its successor, which is counted instead; it
+			// is only kept briefly so a retried refresh can be answered.
+			continue
+		}
 		a := aggs[rt.ClientID]
 		if a == nil {
 			a = &agg{}
@@ -188,12 +194,15 @@ func (s *Server) RevokeClient(id string) error {
 // PruneStale removes registrations that are dead weight: no unexpired access
 // or refresh token, no pending authorization code, and neither registered nor
 // last seen at /authorize within pruneGrace (so a client mid-authorization is
-// never removed). It returns how many were removed, persisting only if any
-// were.
+// never removed). It returns how many were removed. If any were removed it
+// persists both files and returns any error; if it only dropped superseded
+// refresh tokens whose replay window is over, it saves just the token file,
+// logging rather than returning a failure.
 func (s *Server) PruneStale() (int, error) {
 	now := time.Now()
 
 	s.mu.Lock()
+	purged := s.purgeRetiredLocked(now) // idle servers never persist otherwise
 	live := make(map[string]bool)
 	for _, at := range s.tokens {
 		if !now.After(at.ExpiresAt) {
@@ -201,6 +210,8 @@ func (s *Server) PruneStale() (int, error) {
 		}
 	}
 	for _, rt := range s.refreshTokens {
+		// Superseded tokens count too: they are gone within replayGrace and
+		// their successor is live anyway, so this at most delays a prune.
 		if !now.After(rt.ExpiresAt) {
 			live[rt.ClientID] = true
 		}
@@ -231,6 +242,14 @@ func (s *Server) PruneStale() (int, error) {
 	s.mu.Unlock()
 
 	if len(stale) == 0 {
+		if purged > 0 {
+			// Only retired tokens went. They are never accepted and are dropped
+			// again on load, so a failed save is only worth a log line, and the
+			// client registry file is untouched.
+			if err := s.persistRefreshTokens(); err != nil {
+				log.Printf("oh-my-graph/auth: prune: %v", err)
+			}
+		}
 		return 0, nil
 	}
 	return len(stale), s.persistAll()

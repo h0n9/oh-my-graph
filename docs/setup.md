@@ -96,6 +96,26 @@ This turns on a full OAuth 2.1 Authorization Code + PKCE flow with Dynamic Clien
 
 To see which AI clients are connected and cut one off, open `/agents` in the web UI. See [Manage connected agents](using-the-graph.md#manage-connected-agents).
 
+### Token lifetimes and dropped connections
+
+Access tokens last 1 hour. Refresh tokens last 90 days from the last refresh and are replaced each time a client refreshes. If a client never receives the refresh response, for example because the host was waking up, it can retry with the same refresh token for 3 minutes, as long as it has not used the new one yet, and gets the same new token back. The flip side is that a leaked refresh token also keeps working for that long after the real client has used it. Change the window with `--refresh-retry-window`, for example `--refresh-retry-window 90s`. The maximum is 15 minutes, and a negative value or one above it stops startup with an error. `0` turns retries off, so a used token is refused at once and a retry shows up as `unknown_token` in the log. The flag only does anything with `--auth`, but a bad value stops startup either way. Refresh tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`.
+
+If a client still reports that its connection was invalidated, look at the server log. Each refresh logs a `refresh:` line, `refresh: client_id=… outcome=… token=… duration=…` (`token` is a short digest of the token, or `none` if the request had no refresh token):
+
+- `ok` and `replayed` are healthy. A large `duration` points at a slow disk or lock contention, for example right after the host wakes.
+- `unknown_token` and `replay_window_over` mean the client presented a token the server no longer accepts. This happens after the token file was removed or the passphrase changed, when the client retries after the retry window (3 minutes by default; with retries off, any retry shows up as `unknown_token`), or when its agent was revoked while the request was in flight. `replay_window_over` means the server still remembered the token; `unknown_token` means it did not.
+- `replay_no_successor` should be rare: the new token was missing or expired while the old one was still in its retry window. It can happen once if the server restarts with a different key mid-retry. Report it if it keeps happening.
+- `expired` means the server still has the token but the client did not refresh for 90 days.
+- `replay_unavailable` means the server could not derive its retry key, so retries cannot be answered. Check the startup log.
+- `replay_chain_advanced` means a client retried with a token whose replacement has itself already been used, so the client holds a newer token. It is refused on purpose. If it repeats, another party may hold an old token: revoke the agent on `/agents`.
+- `internal_error` means the server could not generate random bytes. `client_gone` should not happen; report it if you see it. Both fail the request and change nothing.
+- `client_mismatch` means the token was issued to a different client.
+- `client_auth_failed` means the client is unknown, was revoked or pruned, sent a wrong secret or none, or sent no client ID.
+
+At startup the server warns if it finds registered clients but no refresh tokens, or cannot decrypt the token file. Every connected client must then authorize again.
+
+Rolling back to an older build is safe, but each client's previously used refresh token can become valid again until it is used or expires.
+
 Use a reverse proxy to terminate HTTPS and limit inbound access with firewall rules where possible. See [Deploy on Sprites](#deploy-on-sprites) for a worked example.
 
 ## Deploy on Sprites
