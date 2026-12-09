@@ -197,6 +197,9 @@ func TestStartupIsQuietWhenTokensLoad(t *testing.T) {
 	if strings.Contains(buf.String(), "WARNING") {
 		t.Fatalf("unexpected warning on a healthy restart: %q", buf.String())
 	}
+	if !strings.Contains(buf.String(), "refresh retry window: "+DefaultReplayGrace.String()) {
+		t.Fatalf("startup log does not state the retry window: %q", buf.String())
+	}
 }
 
 func TestRefreshLogMarksAMissingToken(t *testing.T) {
@@ -211,7 +214,7 @@ func TestRefreshLogMarksAMissingToken(t *testing.T) {
 
 // Cases the main table does not cover: chain advanced, the Basic-auth client
 // id, and internal_error.
-func TestRefreshOutcomesChainBasicAndRandom(t *testing.T) {
+func TestRefreshOutcomesChainAdvancedBasicAuthAndInternalError(t *testing.T) {
 	t.Run("chain advanced", func(t *testing.T) {
 		srv, ts := newTestHTTPServer(t, "pw")
 		owner, a := connectedClient(t, srv, ts)

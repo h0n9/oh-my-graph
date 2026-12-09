@@ -51,7 +51,7 @@
 // how to tell these cases apart.
 //
 // The trade-off: a refresh token that leaks is honoured for replayGrace after
-// the real client has used it, so strict reuse detection is given up. The
+// the real client has used it, so strict single use is given up. The
 // window is short and a copied token cannot walk the chain further than one
 // hop. Someone holding a copy of the current token can still keep following
 // the chain alongside the legitimate client, as long as each refreshes within
@@ -103,7 +103,7 @@ const (
 	// raced itself retries with the token it already used; inside this window
 	// that retry is answered instead of being rejected, which would make the
 	// client treat the whole connection as dead. Past it a retry is refused,
-	// and the token is purged at the next save.
+	// and the token is purged at the next save or prune, or on load.
 	DefaultReplayGrace = 3 * time.Minute
 
 	// MaxReplayGrace caps Config.ReplayGrace. The window is also how long a
@@ -112,8 +112,8 @@ const (
 
 	// replayPersistEvery is the least a replay must advance a token's
 	// LastUsedAt for the replay to rewrite the token file. With a window
-	// shorter than this a replay never saves it, which is harmless: the drift
-	// is less than the window and the next save writes it.
+	// shorter than this a replay practically never saves it, which is
+	// harmless: the drift is less than the window and the next save writes it.
 	replayPersistEvery = time.Minute
 )
 
@@ -1519,7 +1519,9 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		// A retry of a refresh that already succeeded: the client most likely
 		// never got the response, or raced itself. Answer it with the same
 		// successor instead of failing, so the connection is not written off.
-		logRefresh(c.ID, s.replayRefreshLocked(w, c, old, pair), rawRefresh, start)
+		s.replayRefreshLocked(w, c, old, pair, func(outcome string) {
+			logRefresh(c.ID, outcome, rawRefresh, start)
+		})
 		return
 	}
 
@@ -1567,37 +1569,44 @@ func replayShouldSave(lastUsed, now time.Time) bool {
 // replayRefreshLocked answers a refresh with an already-superseded token. The
 // caller holds s.mu, which this releases before writing. old is that token and
 // pair.refresh is its derived successor. It succeeds only if the replay window
-// is open and the successor still exists (one that is missing or expired ends
-// the chain). It responds with a fresh access token -- access tokens
-// are memory-only and cheap -- with the same refresh token as the first time.
+// is open and the successor still exists; the successor normally outlives the
+// window, so a missing or expired one (a defensive case) ends the chain. It
+// responds with a fresh access token -- access tokens are memory-only and
+// cheap -- with the same refresh token as the first time.
 // The map is unchanged apart from the successor's LastUsedAt, which is saved
 // best-effort (a failed write is logged, never returned to the client) and
 // only when it moved by replayPersistEvery or more, so a client repeating
 // retries cannot make every one of them rewrite the token file. A
 // replay is refused if the successor has itself been redeemed: the client
 // already holds a newer token, and answering would let a copied old token walk
-// the chain one hop per window. The result is the outcome label for logRefresh.
-func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refreshToken, pair tokenPair) string {
+// the chain one hop per window. It reports the outcome label through
+// logOutcome just before it writes the response, so the logged duration does
+// not include writing it (as for a first redemption).
+func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refreshToken, pair tokenPair, logOutcome func(outcome string)) {
 	now := time.Now()
-	reject := func(outcome string) string {
+	reject := func(outcome string) {
 		s.mu.Unlock()
+		logOutcome(outcome)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid, expired, or was issued to a different client")
-		return outcome
 	}
 	if s.successorKey == nil {
-		return reject("replay_unavailable")
+		reject("replay_unavailable")
+		return
 	}
 	if old.retired(now, s.replayGrace) {
-		return reject("replay_window_over")
+		reject("replay_window_over")
+		return
 	}
 	next, ok := s.refreshTokens[hashToken(pair.refresh)]
 	// The ClientID check is defensive: a derived successor is always minted for
 	// the predecessor's client.
 	if !ok || next.ClientID != c.ID || now.After(next.ExpiresAt) {
-		return reject("replay_no_successor")
+		reject("replay_no_successor")
+		return
 	}
 	if next.superseded() {
-		return reject("replay_chain_advanced")
+		reject("replay_chain_advanced")
+		return
 	}
 	save := replayShouldSave(next.LastUsedAt, now)
 	next.LastUsedAt = now // a replay is a use
@@ -1611,8 +1620,8 @@ func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refr
 	if persistErr != nil {
 		log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort, as for a first redemption
 	}
+	logOutcome("replayed")
 	writeTokenResponse(w, pair, scope)
-	return "replayed"
 }
 
 // tokenPair is a freshly generated access/refresh pair that has not been

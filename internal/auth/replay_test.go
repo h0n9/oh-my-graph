@@ -43,6 +43,9 @@ func supersedeAt(srv *Server, raw string, at time.Time) {
 func TestReplayReturnsSameRefreshAndFreshAccess(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, refresh := connectedClient(t, srv, ts)
+	srv.mu.Lock() // no test helper sets a scope, so give the grant one
+	srv.refreshTokens[hashToken(refresh)].Scope = "graph"
+	srv.mu.Unlock()
 
 	_, first := refreshRequest(t, srv, owner, refresh)
 	status, second := refreshRequest(t, srv, owner, refresh)
@@ -58,6 +61,12 @@ func TestReplayReturnsSameRefreshAndFreshAccess(t *testing.T) {
 	}
 	if !accessTokenWorks(srv, a1) || !accessTokenWorks(srv, a2) {
 		t.Fatal("an access token from the original or the replayed response is rejected")
+	}
+	srv.mu.Lock()
+	orig, replayed := srv.tokens[a1], srv.tokens[a2]
+	srv.mu.Unlock()
+	if orig.Scope != "graph" || replayed.ClientID != orig.ClientID || replayed.Scope != orig.Scope {
+		t.Fatalf("replayed access token is for %q/%q, want %q/%q", replayed.ClientID, replayed.Scope, orig.ClientID, orig.Scope)
 	}
 }
 
@@ -108,8 +117,8 @@ func TestReplayByWrongClientIsRejected(t *testing.T) {
 	}
 }
 
-// If the successor is gone (removed or expired), the old token must not
-// resurrect a session.
+// If the successor is gone, the old token must not resurrect a session. (An
+// expired successor is covered by TestReplayRejectedWhenSuccessorExpired.)
 func TestReplayAfterSuccessorRemovedIsRejected(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, refresh := connectedClient(t, srv, ts)
@@ -268,9 +277,16 @@ func TestNoSuccessorKeyRefreshWorksReplayRejected(t *testing.T) {
 	srv.successorKey = nil
 	srv.mu.Unlock()
 
+	srv.mu.Lock()
+	nonce := srv.refreshTokens[hashToken(refresh)].Nonce
+	srv.mu.Unlock()
+
 	status, body := refreshRequest(t, srv, owner, refresh)
 	if status != http.StatusOK {
 		t.Fatalf("refresh without key: %d %v", status, body)
+	}
+	if tokenField(t, body, "refresh_token") == deriveSuccessor(nil, refresh, nonce) {
+		t.Fatal("without a key the successor must be random, not derived")
 	}
 	if status, _ := refreshRequest(t, srv, owner, refresh); status != http.StatusBadRequest {
 		t.Fatalf("replay without key: status %d, want 400", status)
@@ -288,8 +304,12 @@ func TestReplayRejectedWhenSuccessorExpired(t *testing.T) {
 	srv.refreshTokens[hashToken(tokenField(t, body, "refresh_token"))].ExpiresAt = time.Now().Add(-time.Minute)
 	srv.mu.Unlock()
 
+	buf := captureLog(t)
 	if status, _ := refreshRequest(t, srv, owner, refresh); status != http.StatusBadRequest {
 		t.Fatalf("replay with an expired successor: status %d, want 400", status)
+	}
+	if !strings.Contains(buf.String(), "outcome=replay_no_successor") {
+		t.Fatalf("log %q lacks replay_no_successor", buf.String())
 	}
 }
 
