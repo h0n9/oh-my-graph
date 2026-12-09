@@ -63,6 +63,14 @@ const (
 	// package's in-memory stores — not this TTL.
 	sessionTTL        = 90 * 24 * time.Hour
 	sessionCookieName = "omg_session"
+
+	// replayGrace is how long a refresh token that has already been redeemed
+	// stays recognisable. A client whose refresh response was lost (a host
+	// cold-waking, a timeout) or that raced itself retries with the token it
+	// already used; inside this window that retry is answered instead of being
+	// rejected, which would make the client treat the whole connection as dead.
+	// Past it the token is purged and the request is just an invalid_grant.
+	replayGrace = 5 * time.Minute
 )
 
 type Config struct {
@@ -123,6 +131,33 @@ type refreshToken struct {
 	ConnectedAt time.Time
 	IssuedAt    time.Time
 	LastUsedAt  time.Time
+
+	// SupersededAt is when this token was redeemed and replaced by its
+	// successor; zero while it is still the client's current token. A
+	// superseded token is kept only for replayGrace (see there) and is never
+	// counted as a live credential. Absent in older token files, which decode
+	// it as zero, so every loaded token is current and no format bump is needed.
+	SupersededAt time.Time
+}
+
+// superseded reports whether the token has been redeemed and replaced.
+func (rt *refreshToken) superseded() bool { return !rt.SupersededAt.IsZero() }
+
+// retired reports whether the token was superseded long enough ago that its
+// replay window is over and it should be forgotten.
+func (rt *refreshToken) retired(now time.Time) bool {
+	return rt.superseded() && now.After(rt.SupersededAt.Add(replayGrace))
+}
+
+// purgeRetiredLocked drops superseded tokens whose replay window has passed.
+// The caller must hold s.mu. It runs on load and on every persist rather than
+// on read paths, so listing connections never changes state.
+func (s *Server) purgeRetiredLocked(now time.Time) {
+	for hash, rt := range s.refreshTokens {
+		if rt.retired(now) {
+			delete(s.refreshTokens, hash)
+		}
+	}
 }
 
 type Server struct {
@@ -345,7 +380,7 @@ func (s *Server) loadRefreshTokens() {
 	now := time.Now()
 	kept := make(map[string]*refreshToken, len(tokens))
 	for tok, rt := range tokens {
-		if now.After(rt.ExpiresAt) {
+		if now.After(rt.ExpiresAt) || rt.retired(now) {
 			continue
 		}
 		kept[tok] = rt
@@ -367,9 +402,6 @@ func (s *Server) loadRefreshTokens() {
 // It returns any error; see persistClients for who treats that as fatal.
 // It must NOT be called with s.mu already held (sync.Mutex is not reentrant).
 func (s *Server) persistRefreshTokens() error {
-	if s.refreshTokensFile == "" {
-		return nil
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.persistRefreshTokensLocked()
@@ -381,6 +413,15 @@ func (s *Server) persistRefreshTokens() error {
 // (and answer from) a token that is not on disk yet, and a restart can never
 // bring back a token that was already rotated away.
 func (s *Server) persistRefreshTokensLocked() error {
+	// Purge first, even with no file configured, so superseded tokens never
+	// accumulate in a memory-only server.
+	s.purgeRetiredLocked(time.Now())
+	return s.writeRefreshTokensLocked()
+}
+
+// writeRefreshTokensLocked encrypts and writes the current refreshTokens map
+// without purging. The caller must hold s.mu.
+func (s *Server) writeRefreshTokensLocked() error {
 	if s.refreshTokensFile == "" {
 		return nil
 	}

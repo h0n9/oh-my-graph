@@ -62,6 +62,11 @@ func (s *Server) ListConnections() []Connection {
 	}
 	aggs := make(map[string]*agg, len(s.clients))
 	for _, rt := range s.refreshTokens {
+		if rt.superseded() {
+			// Already replaced by its successor, which is counted instead; it
+			// is only kept briefly so a retried refresh can be answered.
+			continue
+		}
 		a := aggs[rt.ClientID]
 		if a == nil {
 			a = &agg{}
@@ -201,6 +206,8 @@ func (s *Server) PruneStale() (int, error) {
 		}
 	}
 	for _, rt := range s.refreshTokens {
+		// Superseded tokens count too: they are gone within replayGrace and
+		// their successor is live anyway, so this at most delays a prune.
 		if !now.After(rt.ExpiresAt) {
 			live[rt.ClientID] = true
 		}
