@@ -29,13 +29,13 @@ func TestRetired(t *testing.T) {
 	}{
 		{"current token", time.Time{}, false},
 		{"just superseded", now, false},
-		{"inside the window", now.Add(-replayGrace + time.Second), false},
-		{"at the boundary", now.Add(-replayGrace), false},
-		{"past the window", now.Add(-replayGrace - time.Second), true},
+		{"inside the window", now.Add(-DefaultReplayGrace + time.Second), false},
+		{"at the boundary", now.Add(-DefaultReplayGrace), false},
+		{"past the window", now.Add(-DefaultReplayGrace - time.Second), true},
 	}
 	for _, c := range cases {
 		rt := &refreshToken{SupersededAt: c.at}
-		if got := rt.retired(now); got != c.want {
+		if got := rt.retired(now, DefaultReplayGrace); got != c.want {
 			t.Errorf("%s: retired = %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -66,7 +66,7 @@ func TestListConnectionsDoesNotPurge(t *testing.T) {
 	now := time.Now()
 	addClient(s, "c1", "Claude", now)
 	addRefresh(s, "old", "c1", now, now, now.Add(time.Hour))
-	setSuperseded(s, "old", now.Add(-2*replayGrace))
+	setSuperseded(s, "old", now.Add(-2*DefaultReplayGrace))
 
 	s.ListConnections()
 	if !hasRefresh(s, "old") {
@@ -84,7 +84,7 @@ func TestPersistPurgesRetiredTokens(t *testing.T) {
 	addRefresh(s, "recent", "c1", now, now, now.Add(time.Hour))
 	addRefresh(s, "retired", "c1", now, now, now.Add(time.Hour))
 	setSuperseded(s, "recent", now.Add(-time.Minute))
-	setSuperseded(s, "retired", now.Add(-2*replayGrace))
+	setSuperseded(s, "retired", now.Add(-2*DefaultReplayGrace))
 
 	s.mu.Lock()
 	err := s.persistRefreshTokensLocked()
@@ -111,7 +111,7 @@ func TestLoadKeepsSupersededInsideWindowAndDropsRetired(t *testing.T) {
 	addRefresh(s, "recent", "c1", now, now, now.Add(time.Hour))
 	addRefresh(s, "retired", "c1", now, now, now.Add(time.Hour))
 	setSuperseded(s, "recent", now.Add(-time.Minute))
-	setSuperseded(s, "retired", now.Add(-2*replayGrace))
+	setSuperseded(s, "retired", now.Add(-2*DefaultReplayGrace))
 	s.mu.Lock()
 	err := s.writeRefreshTokensLocked()
 	s.mu.Unlock()
@@ -142,7 +142,7 @@ func TestPruneStalePurgesRetiredTokens(t *testing.T) {
 	addRefresh(s, "recent", "c1", now, now, now.Add(time.Hour))
 	addRefresh(s, "retired", "c1", now, now, now.Add(time.Hour))
 	setSuperseded(s, "recent", now.Add(-time.Minute))
-	setSuperseded(s, "retired", now.Add(-2*replayGrace))
+	setSuperseded(s, "retired", now.Add(-2*DefaultReplayGrace))
 
 	n, err := s.PruneStale()
 	if err != nil {
@@ -172,7 +172,7 @@ func TestPruneStalePersistsPurgeOnly(t *testing.T) {
 	if err := s.persistRefreshTokens(); err != nil {
 		t.Fatal(err)
 	}
-	setSuperseded(s, "retired", now.Add(-2*replayGrace))
+	setSuperseded(s, "retired", now.Add(-2*DefaultReplayGrace))
 	if _, err := s.PruneStale(); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestPruneStaleSwallowsPurgeOnlySaveFailure(t *testing.T) {
 	addClient(s, "c1", "Claude", now)
 	addRefresh(s, "current", "c1", now, now, now.Add(time.Hour))
 	addRefresh(s, "retired", "c1", now, now, now.Add(time.Hour))
-	setSuperseded(s, "retired", now.Add(-2*replayGrace))
+	setSuperseded(s, "retired", now.Add(-2*DefaultReplayGrace))
 	buf := captureLog(t)
 
 	n, err := s.PruneStale()
@@ -208,5 +208,81 @@ func TestPruneStaleSwallowsPurgeOnlySaveFailure(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "prune:") {
 		t.Fatalf("save failure not logged: %q", buf.String())
+	}
+}
+
+func TestReplayGraceFor(t *testing.T) {
+	for name, c := range map[string]struct{ in, want time.Duration }{
+		"zero is the default":      {0, DefaultReplayGrace},
+		"negative turns it off":    {-time.Second, 0},
+		"in range is kept":         {90 * time.Second, 90 * time.Second},
+		"the maximum is kept":      {MaxReplayGrace, MaxReplayGrace},
+		"above the maximum capped": {MaxReplayGrace + time.Second, MaxReplayGrace},
+	} {
+		if got := replayGraceFor(c.in); got != c.want {
+			t.Errorf("%s: replayGraceFor(%v) = %v, want %v", name, c.in, got, c.want)
+		}
+	}
+}
+
+func TestReplayGraceFromUser(t *testing.T) {
+	for name, c := range map[string]struct {
+		in      time.Duration
+		want    time.Duration
+		wantErr bool
+	}{
+		"zero means off":    {0, -1, false},
+		"in range is kept":  {90 * time.Second, 90 * time.Second, false},
+		"default":           {DefaultReplayGrace, DefaultReplayGrace, false},
+		"maximum":           {MaxReplayGrace, MaxReplayGrace, false},
+		"negative":          {-time.Second, 0, true},
+		"above the maximum": {MaxReplayGrace + time.Second, 0, true},
+	} {
+		got, err := ReplayGraceFromUser(c.in)
+		if (err != nil) != c.wantErr || got != c.want {
+			t.Errorf("%s: ReplayGraceFromUser(%v) = (%v, %v), want (%v, err=%v)", name, c.in, got, err, c.want, c.wantErr)
+		}
+		if err == nil && c.want < 0 && replayGraceFor(got) != 0 {
+			t.Errorf("%s: the Config value %v does not turn retries off", name, got)
+		}
+	}
+}
+
+// With a shorter configured window, loading the token file drops entries that
+// are past it even though they would be inside the default window.
+func TestLoadUsesConfiguredWindow(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	first := NewServer(cfg)
+	now := time.Now()
+	addClient(first, "c1", "Claude", now)
+	addRefresh(first, "current", "c1", now, now, now.Add(time.Hour))
+	addRefresh(first, "older", "c1", now, now, now.Add(time.Hour))
+	setSuperseded(first, "older", now.Add(-2*time.Minute))
+	if err := first.persistRefreshTokens(); err != nil { // default window: kept
+		t.Fatal(err)
+	}
+
+	cfg.ReplayGrace = time.Minute
+	short := NewServer(cfg)
+	if hasRefresh(short, "older") || !hasRefresh(short, "current") {
+		t.Fatal("a 1 minute window kept a token superseded 2 minutes ago, or lost the current one")
+	}
+	cfg.ReplayGrace = 0 // the default, 3 minutes
+	long := NewServer(cfg)
+	if !hasRefresh(long, "older") {
+		t.Fatal("the default window dropped a token superseded 2 minutes ago")
+	}
+}
+
+// With no window at all a superseded token is retired immediately, even when
+// the clock has not ticked since it was marked.
+func TestRetiredWithNoWindow(t *testing.T) {
+	now := time.Now()
+	rt := &refreshToken{SupersededAt: now}
+	if !rt.retired(now, 0) {
+		t.Fatal("a token superseded at the same instant is not retired with no window")
+	}
+	if (&refreshToken{}).retired(now, 0) {
+		t.Fatal("a current token must never be retired")
 	}
 }

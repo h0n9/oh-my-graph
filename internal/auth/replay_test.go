@@ -88,7 +88,7 @@ func TestReplayAfterWindowIsRejected(t *testing.T) {
 	owner, refresh := connectedClient(t, srv, ts)
 	refreshRequest(t, srv, owner, refresh)
 
-	supersedeAt(srv, refresh, time.Now().Add(-replayGrace-time.Second))
+	supersedeAt(srv, refresh, time.Now().Add(-DefaultReplayGrace-time.Second))
 	status, body := refreshRequest(t, srv, owner, refresh)
 	if status != http.StatusBadRequest || body["error"] != "invalid_grant" {
 		t.Fatalf("replay after window: %d %v, want 400 invalid_grant", status, body)
@@ -454,5 +454,57 @@ func TestReplayPersistsPastThrottleInterval(t *testing.T) {
 	}
 	if bytes.Equal(before, after) {
 		t.Fatal("a replay past the throttle interval did not rewrite the token file")
+	}
+}
+
+// The window follows Config.ReplayGrace: a token superseded two minutes ago is
+// still retryable with the default 3 minutes but not with a 1 minute window.
+func TestReplayWindowIsConfigurable(t *testing.T) {
+	for name, c := range map[string]struct {
+		grace time.Duration
+		want  int
+	}{
+		"default":    {0, http.StatusOK},
+		"1 minute":   {time.Minute, http.StatusBadRequest},
+		"10 minutes": {10 * time.Minute, http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig(t.TempDir(), "pw")
+			cfg.ReplayGrace = c.grace
+			srv, ts := newTestHTTPServerWithConfig(t, cfg)
+			owner, refresh := connectedClient(t, srv, ts)
+			refreshRequest(t, srv, owner, refresh)
+			supersedeAt(srv, refresh, time.Now().Add(-2*time.Minute))
+			if status, _ := refreshRequest(t, srv, owner, refresh); status != c.want {
+				t.Fatalf("replay 2 minutes after redeeming: status %d, want %d", status, c.want)
+			}
+		})
+	}
+}
+
+// A negative Config.ReplayGrace turns retries off: the redeemed token is
+// refused at once and is not kept.
+func TestReplayDisabled(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	cfg.ReplayGrace = -1
+	buf := captureLog(t)
+	srv, ts := newTestHTTPServerWithConfig(t, cfg)
+	if !strings.Contains(buf.String(), "refresh retry window: off") {
+		t.Fatalf("startup log does not say retries are off: %q", buf.String())
+	}
+	owner, refresh := connectedClient(t, srv, ts)
+
+	status, body := refreshRequest(t, srv, owner, refresh)
+	if status != http.StatusOK {
+		t.Fatalf("first refresh: status %d", status)
+	}
+	if status, _ := refreshRequest(t, srv, owner, refresh); status != http.StatusBadRequest {
+		t.Fatalf("retry with retries off: status %d, want 400", status)
+	}
+	if hasRefresh(srv, hashToken(refresh)) {
+		t.Fatal("redeemed token was kept with retries off")
+	}
+	if status, _ := refreshRequest(t, srv, owner, tokenField(t, body, "refresh_token")); status != http.StatusOK {
+		t.Fatalf("the new token must still work: status %d", status)
 	}
 }

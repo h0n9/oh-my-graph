@@ -34,7 +34,8 @@
 // once. A client whose refresh response was lost (a host cold-waking, a
 // timeout) or that raced itself retries with the token it already spent; if
 // that were rejected the client would write the whole connection off. So a
-// redeemed token is kept, marked superseded, for replayGrace, and a retry
+// redeemed token is kept, marked superseded, for the replay window
+// (Server.replayGrace, DefaultReplayGrace unless configured), and a retry
 // inside that window gets the same successor again plus a fresh access token.
 //
 // To return the same successor without ever storing a raw refresh token, the
@@ -96,16 +97,23 @@ const (
 	sessionTTL        = 90 * 24 * time.Hour
 	sessionCookieName = "omg_session"
 
-	// replayGrace is how long a refresh token that has already been redeemed
-	// stays recognisable. A client whose refresh response was lost (a host
-	// cold-waking, a timeout) or that raced itself retries with the token it
-	// already used; inside this window that retry is answered instead of being
-	// rejected, which would make the client treat the whole connection as dead.
-	// Past it a retry is refused, and the token is purged at the next save.
-	replayGrace = 5 * time.Minute
+	// DefaultReplayGrace is how long, by default, a refresh token that has
+	// already been redeemed stays recognisable (Server.replayGrace). A client
+	// whose refresh response was lost (a host cold-waking, a timeout) or that
+	// raced itself retries with the token it already used; inside this window
+	// that retry is answered instead of being rejected, which would make the
+	// client treat the whole connection as dead. Past it a retry is refused,
+	// and the token is purged at the next save.
+	DefaultReplayGrace = 3 * time.Minute
+
+	// MaxReplayGrace caps Config.ReplayGrace. The window is also how long a
+	// leaked, already-used refresh token keeps working, so it stays short.
+	MaxReplayGrace = 15 * time.Minute
 
 	// replayPersistEvery is the least a replay must advance a token's
-	// LastUsedAt for the replay to rewrite the token file.
+	// LastUsedAt for the replay to rewrite the token file. With a window
+	// shorter than this a replay never saves it, which is harmless: the drift
+	// is less than the window and the next save writes it.
 	replayPersistEvery = time.Minute
 )
 
@@ -114,6 +122,28 @@ type Config struct {
 	OwnerPassphrase   string
 	ClientsFile       string // optional; persists DCR client registrations across restarts
 	RefreshTokensFile string // optional; persists refresh tokens (AES-256-GCM encrypted) across restarts
+
+	// ReplayGrace is how long a refresh token that was already redeemed can be
+	// retried (see DefaultReplayGrace). Zero means DefaultReplayGrace, a
+	// negative value turns retries off (a redeemed token is refused at once),
+	// and anything above MaxReplayGrace is capped to it. A value typed by a
+	// user, where 0 means "off", goes through ReplayGraceFromUser instead.
+	ReplayGrace time.Duration
+}
+
+// ReplayGraceFromUser converts a retry window typed by a user, where 0 means
+// "retries off", into a Config.ReplayGrace value. It rejects negative values
+// and anything above MaxReplayGrace rather than capping them.
+func ReplayGraceFromUser(d time.Duration) (time.Duration, error) {
+	switch {
+	case d < 0:
+		return 0, fmt.Errorf("retry window %s must not be negative", d)
+	case d > MaxReplayGrace:
+		return 0, fmt.Errorf("retry window %s is above the maximum of %s", d, MaxReplayGrace)
+	case d == 0:
+		return -1, nil // Config spells "off" as a negative value
+	}
+	return d, nil
 }
 
 type client struct {
@@ -187,8 +217,10 @@ func (rt *refreshToken) superseded() bool { return !rt.SupersededAt.IsZero() }
 
 // retired reports whether the token was superseded long enough ago that its
 // replay window is over and it should be forgotten.
-func (rt *refreshToken) retired(now time.Time) bool {
-	return rt.superseded() && now.After(rt.SupersededAt.Add(replayGrace))
+func (rt *refreshToken) retired(now time.Time, grace time.Duration) bool {
+	// With no window at all, retired at once: comparing times would depend on
+	// the clock having ticked between marking and purging.
+	return rt.superseded() && (grace <= 0 || now.After(rt.SupersededAt.Add(grace)))
 }
 
 // purgeRetiredLocked drops superseded tokens whose replay window has passed.
@@ -201,7 +233,7 @@ func (rt *refreshToken) retired(now time.Time) bool {
 func (s *Server) purgeRetiredLocked(now time.Time) int {
 	n := 0
 	for hash, rt := range s.refreshTokens {
-		if rt.retired(now) {
+		if rt.retired(now, s.replayGrace) {
 			delete(s.refreshTokens, hash)
 			n++
 		}
@@ -243,6 +275,10 @@ type Server struct {
 	// die with the process anyway, so a successor never has to be re-derived
 	// after a restart. It is nil only if even that failed.
 	successorKey []byte
+
+	// replayGrace is how long a redeemed refresh token can still be retried;
+	// see DefaultReplayGrace. Set once in NewServer from Config.ReplayGrace.
+	replayGrace time.Duration
 }
 
 func NewServer(cfg Config) *Server {
@@ -260,9 +296,15 @@ func NewServer(cfg Config) *Server {
 		refreshTokens:        make(map[string]*refreshToken),
 		sessions:             make(map[string]time.Time),
 		lastSeen:             make(map[string]time.Time),
+		replayGrace:          replayGraceFor(cfg.ReplayGrace),
 	}
 	s.loadClients()
 	warned := s.loadRefreshTokens() // true if it already warned about the file
+	if s.replayGrace > 0 {
+		log.Printf("oh-my-graph/auth: refresh retry window: %s", s.replayGrace)
+	} else {
+		log.Printf("oh-my-graph/auth: refresh retry window: off (a used refresh token is refused at once)")
+	}
 	if s.refreshTokensFile != "" && len(s.clients) > 0 && len(s.refreshTokens) == 0 && !warned {
 		// The usual signature of a wiped or unreadable token file: clients are
 		// registered (their ids survive) but hold no usable refresh token, so
@@ -286,6 +328,21 @@ func NewServer(cfg Config) *Server {
 		}
 	}
 	return s
+}
+
+// replayGraceFor turns Config.ReplayGrace into the window the server uses:
+// zero is the default, negative is no window at all, and a value above
+// MaxReplayGrace is capped.
+func replayGraceFor(configured time.Duration) time.Duration {
+	switch {
+	case configured == 0:
+		return DefaultReplayGrace
+	case configured < 0:
+		return 0
+	case configured > MaxReplayGrace:
+		return MaxReplayGrace
+	}
+	return configured
 }
 
 // loadClients best-effort restores DCR client registrations from disk so a
@@ -464,7 +521,7 @@ func (s *Server) loadRefreshTokens() (warned bool) {
 	now := time.Now()
 	kept := make(map[string]*refreshToken, len(tokens))
 	for tok, rt := range tokens {
-		if now.After(rt.ExpiresAt) || rt.retired(now) {
+		if now.After(rt.ExpiresAt) || rt.retired(now, s.replayGrace) {
 			continue
 		}
 		kept[tok] = rt
@@ -1530,7 +1587,7 @@ func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refr
 	if s.successorKey == nil {
 		return reject("replay_unavailable")
 	}
-	if old.retired(now) {
+	if old.retired(now, s.replayGrace) {
 		return reject("replay_window_over")
 	}
 	next, ok := s.refreshTokens[hashToken(pair.refresh)]

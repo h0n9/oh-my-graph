@@ -64,7 +64,7 @@ func TestRefreshOutcomesAreLogged(t *testing.T) {
 			srv.mu.Lock()
 			srv.successorKey = key
 			srv.mu.Unlock()
-			supersedeAt(srv, refresh, time.Now().Add(-replayGrace-time.Second))
+			supersedeAt(srv, refresh, time.Now().Add(-DefaultReplayGrace-time.Second))
 		}, "outcome=replay_window_over"},
 	}
 	for _, c := range cases {
