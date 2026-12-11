@@ -2,11 +2,14 @@ package auth
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -270,4 +273,244 @@ func TestStartupWarnsWhenEveryTokenExpired(t *testing.T) {
 	if n := strings.Count(out, "WARNING"); n != 1 || !strings.Contains(out, "no refresh tokens loaded") {
 		t.Fatalf("want exactly one no-refresh-tokens warning, got %d: %q", n, out)
 	}
+}
+
+// --- chain fields ---
+
+var kvPattern = regexp.MustCompile(`(\w+)=("(?:[^"\\]|\\.)*"|\S+)`)
+
+// parseLog splits captured log output into lines that contain kind, each as a
+// field map. Quoted values are returned unquoted-by-one-level only (the quotes
+// are stripped, escapes kept), which is enough for equality checks here.
+func parseLog(out, kind string) []map[string]string {
+	var lines []map[string]string
+	for _, l := range strings.Split(out, "\n") {
+		if !strings.Contains(l, kind) {
+			continue
+		}
+		f := map[string]string{}
+		for _, m := range kvPattern.FindAllStringSubmatch(l, -1) {
+			f[m[1]] = strings.Trim(m[2], `"`)
+		}
+		lines = append(lines, f)
+	}
+	return lines
+}
+
+// onlyLine parses the single log line containing kind.
+func onlyLine(t *testing.T, buf *bytes.Buffer, kind string) map[string]string {
+	t.Helper()
+	lines := parseLog(buf.String(), kind)
+	if len(lines) != 1 {
+		t.Fatalf("want exactly one %q line, got %d in %q", kind, len(lines), buf.String())
+	}
+	return lines[0]
+}
+
+// refreshRequestFrom is refreshRequest with a caller's User-Agent and
+// X-Forwarded-For header.
+func refreshRequestFrom(t *testing.T, srv *Server, clientID, refresh, ua, xff string) (int, map[string]any) {
+	t.Helper()
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {clientID},
+		"refresh_token": {refresh},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("X-Forwarded-For", xff)
+	rec := httptest.NewRecorder()
+	srv.handleToken(rec, req)
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	return rec.Code, body
+}
+
+// familyOf is the chain id the server should log for a stored refresh token.
+func familyOf(srv *Server, raw string) string {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	rt := srv.refreshTokens[hashToken(raw)]
+	return familyID(rt.ClientID, connectedAtOf(rt, srv.clients[rt.ClientID]))
+}
+
+func wantField(t *testing.T, line map[string]string, key, want string) {
+	t.Helper()
+	if got := line[key]; got != want {
+		t.Errorf("%s = %q, want %q (line %v)", key, got, want, line)
+	}
+}
+
+func TestRefreshLogFieldsPerOutcome(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, refresh := connectedClient(t, srv, ts)
+	intruder, _ := registerClient(t, ts.URL)
+	fam := familyOf(srv, refresh)
+	buf := captureLog(t)
+
+	// First use: new successor, new access token, the caller's details.
+	_, first := refreshRequestFrom(t, srv, owner, refresh, "claude-code/1.0", "203.0.113.7")
+	next, access := tokenField(t, first, "refresh_token"), tokenField(t, first, "access_token")
+	l := onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "outcome", "ok")
+	wantField(t, l, "family", fam)
+	wantField(t, l, "successor", digest(next))
+	wantField(t, l, "successor_state", "new")
+	wantField(t, l, "at", digest(access))
+	wantField(t, l, "since_rotated_ms", "-")
+	wantField(t, l, "status", "200")
+	wantField(t, l, "xff", "203.0.113.7")
+	wantField(t, l, "ua", "claude-code/1.0")
+	if l["token_age_ms"] == "-" || l["token_age_ms"] == "" {
+		t.Errorf("token_age_ms missing: %v", l)
+	}
+
+	// The successor's own refresh continues the same chain: its token is the
+	// previous line's successor and the family is unchanged.
+	buf.Reset()
+	_, second := refreshRequestFrom(t, srv, owner, next, "claude-code/1.0", "203.0.113.7")
+	l = onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "token", digest(next))
+	wantField(t, l, "family", fam)
+	wantField(t, l, "successor", digest(tokenField(t, second, "refresh_token")))
+
+	// Retry of the first token: the same successor as before, now already used.
+	buf.Reset()
+	status, retry := refreshRequestFrom(t, srv, owner, refresh, "claude.ai/web", "198.51.100.9")
+	l = onlyLine(t, buf, "refresh: client_id")
+	if status != http.StatusBadRequest {
+		t.Fatalf("retry after the chain advanced: status %d %v", status, retry)
+	}
+	wantField(t, l, "outcome", "replay_chain_advanced")
+	wantField(t, l, "family", fam)
+	wantField(t, l, "successor", digest(next))
+	wantField(t, l, "successor_state", "redeemed")
+	wantField(t, l, "status", "400")
+	wantField(t, l, "xff", "198.51.100.9")
+	wantField(t, l, "ua", "claude.ai/web")
+	if l["since_rotated_ms"] == "-" || l["since_rotated_ms"] == "" {
+		t.Errorf("a retry of a rotated token must say how long ago it rotated: %v", l)
+	}
+
+	// Wrong client: described by the token's own chain, with its real owner.
+	buf.Reset()
+	refreshRequest(t, srv, intruder, refresh)
+	l = onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "outcome", "client_mismatch")
+	wantField(t, l, "family", fam)
+	wantField(t, l, "token_client", owner)
+
+	// Unknown token and unknown client carry no chain.
+	buf.Reset()
+	refreshRequest(t, srv, owner, "no-such-token")
+	l = onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "outcome", "unknown_token")
+	wantField(t, l, "family", "-")
+	wantField(t, l, "successor_state", "-")
+	wantField(t, l, "status", "400")
+
+	buf.Reset()
+	refreshRequest(t, srv, "nobody", refresh)
+	l = onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "outcome", "client_auth_failed")
+	wantField(t, l, "status", "401")
+}
+
+func TestRefreshRetryLogsSameSuccessorAndFamily(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, refresh := connectedClient(t, srv, ts)
+	buf := captureLog(t)
+
+	_, first := refreshRequest(t, srv, owner, refresh)
+	buf.Reset()
+	status, again := refreshRequest(t, srv, owner, refresh)
+	if status != http.StatusOK {
+		t.Fatalf("retry: %d %v", status, again)
+	}
+	l := onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "outcome", "replayed")
+	wantField(t, l, "family", familyOf(srv, refresh))
+	wantField(t, l, "successor", digest(tokenField(t, first, "refresh_token")))
+	wantField(t, l, "successor_state", "current")
+	wantField(t, l, "at", digest(tokenField(t, again, "access_token")))
+	wantField(t, l, "status", "200")
+}
+
+func TestRefreshSuccessorStateMissing(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, refresh := connectedClient(t, srv, ts)
+	refreshRequest(t, srv, owner, refresh)
+	srv.mu.Lock()
+	for h, rt := range srv.refreshTokens {
+		if !rt.superseded() {
+			delete(srv.refreshTokens, h)
+		}
+	}
+	srv.mu.Unlock()
+	buf := captureLog(t)
+	refreshRequest(t, srv, owner, refresh)
+	l := onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "outcome", "replay_no_successor")
+	wantField(t, l, "successor_state", "missing")
+}
+
+// A token from a file written before ConnectedAt existed must land in the same
+// family as its successors, and the families must not depend on the zero time.
+func TestRefreshFamilyForLegacyToken(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, refresh := connectedClient(t, srv, ts)
+	srv.mu.Lock()
+	srv.refreshTokens[hashToken(refresh)].ConnectedAt = time.Time{}
+	want := familyID(owner, srv.clients[owner].CreatedAt)
+	srv.mu.Unlock()
+	buf := captureLog(t)
+
+	_, body := refreshRequest(t, srv, owner, refresh)
+	l := onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "family", want)
+
+	buf.Reset()
+	refreshRequest(t, srv, owner, tokenField(t, body, "refresh_token"))
+	l = onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "family", want)
+}
+
+func TestRefreshLogOneLineWithHostileHeaders(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, refresh := connectedClient(t, srv, ts)
+	buf := captureLog(t)
+	ua := "ua\r\noh-my-graph/auth: refresh: forged " + strings.Repeat("A", 500)
+	refreshRequestFrom(t, srv, owner, refresh, ua, "1.2.3.4\n5.6.7.8")
+	out := buf.String()
+	// The request line and the refresh line, nothing forged in between.
+	if n := strings.Count(out, "\n"); n != 2 {
+		t.Fatalf("want 2 log lines, got %d: %q", n, out)
+	}
+	if len(parseLog(out, "refresh: client_id")) != 1 {
+		t.Fatalf("a header forged a refresh line: %q", out)
+	}
+	if strings.Contains(out, strings.Repeat("A", 250)) {
+		t.Fatal("ua not clipped to 200 bytes")
+	}
+}
+
+// failingWriter fails every body write, like a connection that already closed.
+type failingWriter struct{ header http.Header }
+
+func (f *failingWriter) Header() http.Header       { return f.header }
+func (f *failingWriter) WriteHeader(int)           {}
+func (f *failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+func TestRefreshWriteFailureIsLogged(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, refresh := connectedClient(t, srv, ts)
+	buf := captureLog(t)
+	form := url.Values{"grant_type": {"refresh_token"}, "client_id": {owner}, "refresh_token": {refresh}}
+	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.handleToken(&failingWriter{header: http.Header{}}, req)
+	l := onlyLine(t, buf, "refresh: write_failed")
+	wantField(t, l, "outcome", "ok")
+	wantField(t, l, "err", "broken pipe")
 }
