@@ -514,3 +514,47 @@ func TestRefreshWriteFailureIsLogged(t *testing.T) {
 	wantField(t, l, "outcome", "ok")
 	wantField(t, l, "err", "broken pipe")
 }
+
+func TestAuthorizationCodeSuccessStartsTheChain(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	id, redirectURI := registerClient(t, ts.URL)
+	buf := captureLog(t)
+
+	_, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, id, redirectURI, "pw")
+	l := onlyLine(t, buf, "token authorization_code: success")
+	wantField(t, l, "family", familyOf(srv, refresh))
+	wantField(t, l, "refresh", digest(refresh))
+	if l["at"] == "" || l["at"] == "-" || l["remote"] == "" {
+		t.Errorf("missing at or remote: %v", l)
+	}
+
+	// The first refresh line continues from that refresh digest.
+	buf.Reset()
+	refreshRequest(t, srv, id, refresh)
+	r := onlyLine(t, buf, "refresh: client_id")
+	wantField(t, r, "token", l["refresh"])
+	wantField(t, r, "family", l["family"])
+
+	// Authorizing the same client again starts a different chain.
+	buf.Reset()
+	_, refresh2 := authorizeAndExchange(t, noRedirectClient(), ts.URL, id, redirectURI, "pw")
+	l2 := onlyLine(t, buf, "token authorization_code: success")
+	if l2["family"] == l["family"] || l2["family"] != familyOf(srv, refresh2) {
+		t.Errorf("re-authorizing must start a new family: %q vs %q", l2["family"], l["family"])
+	}
+}
+
+func TestNoSuccessLineWhenClientVanishedBeforeIssue(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	id, _ := registerClient(t, ts.URL)
+	buf := captureLog(t)
+	srv.mu.Lock()
+	srv.removeClientLocked(id)
+	srv.mu.Unlock()
+	if _, _, ok := srv.issueTokenPair(httptest.NewRecorder(), id, ""); ok {
+		t.Fatal("issued a pair for a removed client")
+	}
+	if strings.Contains(buf.String(), "success") {
+		t.Fatalf("success logged for a removed client: %q", buf.String())
+	}
+}

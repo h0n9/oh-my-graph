@@ -1457,8 +1457,17 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	log.Printf("oh-my-graph/auth: token authorization_code: success for client_id=%s", c.ID)
-	s.issueTokenPair(w, c.ID, ac.Scope)
+	// issueTokenPair has already answered the client. Logging here, inside the
+	// handler, still precedes the client's next request: the small response is
+	// only flushed when the handler returns.
+	if family, pair, ok := s.issueTokenPair(w, c.ID, ac.Scope); ok {
+		// This line starts the refresh chain in the log: refresh= is generation
+		// 0, and each refresh: line's successor= extends it. Logging only after
+		// the pair is stored means a client that vanished meanwhile gets no
+		// success line.
+		log.Printf("oh-my-graph/auth: token authorization_code: success for client_id=%s family=%s refresh=%s at=%s %s",
+			c.ID, family, digest(pair.refresh), digest(pair.access), reqMeta(r))
+	}
 }
 
 // refreshLog is one refresh request's log line. The handler fills in what it
@@ -1781,20 +1790,23 @@ func (s *Server) mintAccessTokenLocked(access, clientID, scope, family, refreshH
 
 // issueTokenPair mints an access/refresh pair for clientID on a first grant
 // (authorization code). The pair is stored and persisted in one critical
-// section.
-func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
+// section. It answers the client itself and returns the pair and the new
+// chain's family id for the caller's log line; ok is false when it answered
+// with an error instead.
+func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string) (family string, pair tokenPair, ok bool) {
 	pair, err := newTokenPair()
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return "", tokenPair{}, false
 	}
 
 	s.mu.Lock()
 	if err := s.mintTokenPairLocked(pair, clientID, scope, time.Time{}); err != nil {
 		s.mu.Unlock()
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client is not registered")
-		return
+		return "", tokenPair{}, false
 	}
+	family = familyID(clientID, s.refreshTokens[hashToken(pair.refresh)].ConnectedAt)
 	persistErr := s.persistRefreshTokensLocked()
 	s.mu.Unlock()
 	if persistErr != nil {
@@ -1804,6 +1816,7 @@ func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
 	if err := writeTokenResponse(w, pair, scope); err != nil {
 		log.Printf("oh-my-graph: encode auth response: %v", err)
 	}
+	return family, pair, true
 }
 
 // writeTokenResponse sends the token response and returns the write error, if
