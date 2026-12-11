@@ -178,6 +178,17 @@ type accessToken struct {
 	ClientID  string
 	Scope     string
 	ExpiresAt time.Time
+
+	// Where the token came from, for log lines only. Access tokens are never
+	// persisted, so these live in memory and change no file format. Family is
+	// the chain id (familyID) and RefreshHash the full SHA-256 of the refresh
+	// token issued with it; RefreshHash is never logged, only digestOfHash of
+	// it. The two flags make the first-use lines print once per token.
+	Family              string
+	RefreshHash         string
+	IssuedAt            time.Time
+	firstUseLogged      bool
+	afterRotationLogged bool
 }
 
 type refreshToken struct {
@@ -614,7 +625,7 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 		const prefix = "Bearer "
 		authz := r.Header.Get("Authorization")
 		if !strings.HasPrefix(authz, prefix) {
-			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: missing/malformed Authorization header (%s)", r.Method, r.URL.Path, describeAuthz(authz))
+			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: missing/malformed Authorization header (%s) %s", clip(r.Method), clip(r.URL.Path), describeAuthz(authz), reqMeta(r))
 			s.unauthorized(w)
 			return
 		}
@@ -624,25 +635,93 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 		s.mu.Lock()
 		at, ok := s.tokens[tok]
 		expired := ok && now.After(at.ExpiresAt)
+		// What to log once s.mu is released. Everything is read here, under the
+		// lock, so the log lines never touch shared state.
+		var use bearerUse
 		if ok && !expired {
 			// Same critical section as the lookup, and only for a token that is
 			// both found and unexpired, so a lookup racing a revoke can't
 			// recreate a lastSeen entry for a client that was just removed.
 			s.lastSeen[at.ClientID] = now
+			use = s.noteBearerUseLocked(at, now)
+		}
+		var known bearerKnown
+		if ok {
+			known = bearerKnown{clientID: at.ClientID, family: at.Family, expiredAgo: msSince(at.ExpiresAt, now)}
 		}
 		s.mu.Unlock()
 		if !ok || expired {
 			who := ""
 			if ok {
-				who = fmt.Sprintf(" client_id=%q", at.ClientID)
+				who = fmt.Sprintf(" client_id=%q at=%s family=%s expired_ago_ms=%s", known.clientID, digest(tok), dash(known.family), known.expiredAgo)
 			}
-			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: token known=%v expired=%v%s", r.Method, r.URL.Path, ok, expired, who)
+			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: token known=%v expired=%v%s %s", clip(r.Method), clip(r.URL.Path), ok, expired, who, reqMeta(r))
 			s.unauthorized(w)
 			return
 		}
+		use.print(tok, r)
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// bearerKnown is what the rejection line says about a token the server knows.
+type bearerKnown struct {
+	clientID, family, expiredAgo string
+}
+
+// bearerUse is what a valid /mcp request adds to the log: which of the two
+// once-per-token lines it triggers and their fields. The zero value logs
+// nothing.
+type bearerUse struct {
+	first, afterRotation bool
+	clientID, family     string
+	refresh              string // digest of the refresh token issued with the access token
+	atAge, sinceRotated  string
+}
+
+// noteBearerUseLocked decides which use lines a valid request owes and marks
+// them done, so each prints once per access token. The caller must hold s.mu.
+// A token counts as used after rotation when the refresh token it was issued
+// with has been replaced or is gone: the holder of that access token is then
+// working from an older state than the newest refresh token.
+func (s *Server) noteBearerUseLocked(at *accessToken, now time.Time) bearerUse {
+	var u bearerUse
+	if at.firstUseLogged && at.afterRotationLogged {
+		return u
+	}
+	rt, found := s.refreshTokens[at.RefreshHash]
+	rotated := at.RefreshHash != "" && (!found || rt.superseded())
+	if !at.firstUseLogged {
+		at.firstUseLogged = true
+		u.first = true
+	}
+	if rotated && !at.afterRotationLogged {
+		at.afterRotationLogged = true
+		u.afterRotation = true
+	}
+	if !u.first && !u.afterRotation {
+		return u
+	}
+	u.clientID, u.family = at.ClientID, at.Family
+	u.refresh = digestOfHash(at.RefreshHash)
+	u.atAge = msSince(at.IssuedAt, now)
+	u.sinceRotated = "-"
+	if rotated && found {
+		u.sinceRotated = msSince(rt.SupersededAt, now)
+	}
+	return u
+}
+
+func (u bearerUse) print(tok string, r *http.Request) {
+	if u.first {
+		log.Printf("oh-my-graph/auth: bearer: first_use client_id=%q at=%s family=%s refresh=%s at_age_ms=%s %s",
+			u.clientID, digest(tok), dash(u.family), u.refresh, u.atAge, reqMeta(r))
+	}
+	if u.afterRotation {
+		log.Printf("oh-my-graph/auth: bearer: used_after_rotation client_id=%q at=%s family=%s refresh=%s since_rotated_ms=%s %s",
+			u.clientID, digest(tok), dash(u.family), u.refresh, u.sinceRotated, reqMeta(r))
+	}
 }
 
 // describeAuthz says what kind of Authorization header was received without
@@ -735,6 +814,23 @@ type registerRequest struct {
 	ClientName              string   `json:"client_name"`
 	RedirectURIs            []string `json:"redirect_uris"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+
+	// RFC 7591 software_id and software_version. Decoded for the log only:
+	// they are neither stored nor echoed in the response.
+	// They are raw JSON so a client that sends something other than a string
+	// there still registers, as before this was decoded at all.
+	SoftwareID      json.RawMessage `json:"software_id"`
+	SoftwareVersion json.RawMessage `json:"software_version"`
+}
+
+// logJSONValue renders a decoded-but-unchecked JSON value for a log line: a
+// string as itself, anything else as its JSON text, clipped.
+func logJSONValue(raw json.RawMessage) string {
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return clip(str)
+	}
+	return clip(string(raw))
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -745,20 +841,22 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	var req registerRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		log.Printf("oh-my-graph/auth: register: malformed JSON body: %v", err)
+		log.Printf("oh-my-graph/auth: register: malformed JSON body: %q %s", clip(err.Error()), reqMeta(r))
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "malformed JSON body")
 		return
 	}
-	log.Printf("oh-my-graph/auth: register: client_name=%q redirect_uris=%q token_endpoint_auth_method=%q", req.ClientName, req.RedirectURIs, req.TokenEndpointAuthMethod)
+	log.Printf("oh-my-graph/auth: register: client_name=%q redirect_uris=%s token_endpoint_auth_method=%q software_id=%q software_version=%q %s",
+		clip(req.ClientName), quoteList(req.RedirectURIs), clip(req.TokenEndpointAuthMethod),
+		logJSONValue(req.SoftwareID), logJSONValue(req.SoftwareVersion), reqMeta(r))
 	if len(req.RedirectURIs) == 0 {
-		log.Printf("oh-my-graph/auth: register: rejected: no redirect_uris")
+		log.Printf("oh-my-graph/auth: register: rejected: no redirect_uris %s", reqMeta(r))
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris is required")
 		return
 	}
 	for _, u := range req.RedirectURIs {
 		parsed, err := url.ParseRequestURI(u)
 		if err != nil || parsed.Scheme == "" {
-			log.Printf("oh-my-graph/auth: register: rejected: invalid redirect_uris entry %q: %v", u, err)
+			log.Printf("oh-my-graph/auth: register: rejected: invalid redirect_uris entry %q: %q %s", clip(u), clip(fmt.Sprint(err)), reqMeta(r))
 			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "invalid redirect_uris entry: "+u)
 			return
 		}
@@ -811,7 +909,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		log.Printf("oh-my-graph/auth: register: %v", err) // best-effort
 	}
 
-	log.Printf("oh-my-graph/auth: register: issued client_id=%s auth_method=%s", clientID, authMethod)
+	log.Printf("oh-my-graph/auth: register: issued client_id=%s auth_method=%q software_id=%q software_version=%q %s",
+		clientID, clip(authMethod), logJSONValue(req.SoftwareID), logJSONValue(req.SoftwareVersion), reqMeta(r))
 	writeJSON(w, http.StatusCreated, resp)
 }
 
@@ -1362,14 +1461,14 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	grantType := r.PostForm.Get("grant_type")
-	log.Printf("oh-my-graph/auth: token: grant_type=%q client_id=%q", grantType, r.PostForm.Get("client_id"))
+	log.Printf("oh-my-graph/auth: token: grant_type=%q client_id=%q", clip(grantType), clip(r.PostForm.Get("client_id")))
 	switch grantType {
 	case "authorization_code":
 		s.handleAuthorizationCodeGrant(w, r)
 	case "refresh_token":
 		s.handleRefreshTokenGrant(w, r)
 	default:
-		log.Printf("oh-my-graph/auth: token: unsupported grant_type=%q", grantType)
+		log.Printf("oh-my-graph/auth: token: unsupported grant_type=%q", clip(grantType))
 		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "supported grant types: authorization_code, refresh_token")
 	}
 }
@@ -1415,7 +1514,7 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 	form := r.PostForm
 	c, errCode, desc := s.authenticateClient(r, form)
 	if errCode != "" {
-		log.Printf("oh-my-graph/auth: token authorization_code: client auth failed for client_id=%q: %s", form.Get("client_id"), desc)
+		log.Printf("oh-my-graph/auth: token authorization_code: client auth failed for client_id=%q: %s", clip(form.Get("client_id")), desc)
 		writeOAuthError(w, http.StatusUnauthorized, errCode, desc)
 		return
 	}
@@ -1434,7 +1533,7 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if ac.ClientID != c.ID || ac.RedirectURI != form.Get("redirect_uri") {
-		log.Printf("oh-my-graph/auth: token authorization_code: mismatch: code.client_id=%s got=%s code.redirect_uri=%q got=%q", ac.ClientID, c.ID, ac.RedirectURI, form.Get("redirect_uri"))
+		log.Printf("oh-my-graph/auth: token authorization_code: mismatch: code.client_id=%s got=%s code.redirect_uri=%q got=%q", ac.ClientID, c.ID, clip(ac.RedirectURI), clip(form.Get("redirect_uri")))
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id or redirect_uri mismatch")
 		return
 	}
@@ -1446,23 +1545,65 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	log.Printf("oh-my-graph/auth: token authorization_code: success for client_id=%s", c.ID)
-	s.issueTokenPair(w, c.ID, ac.Scope)
+	// issueTokenPair has already answered the client. Logging here, inside the
+	// handler, still precedes the client's next request: the small response is
+	// only flushed when the handler returns.
+	if family, pair, ok := s.issueTokenPair(w, c.ID, ac.Scope); ok {
+		// This line starts the refresh chain in the log: refresh= is generation
+		// 0, and each refresh: line's successor= extends it. Logging only after
+		// the pair is stored means a client that vanished meanwhile gets no
+		// success line.
+		log.Printf("oh-my-graph/auth: token authorization_code: success for client_id=%s family=%s refresh=%s at=%s %s",
+			c.ID, family, digest(pair.refresh), digest(pair.access), reqMeta(r))
+	}
 }
 
-// logRefresh records how one refresh request ended, so a connector that keeps
-// "being invalidated" can be traced to a reason. Only a short prefix of the
-// token's SHA-256 digest is logged (enough to correlate a retry with its first
-// attempt), never the token. duration includes lock wait and the write to
-// disk, so a large value points at a slow disk or lock contention, for
-// example right after the host wakes.
-func logRefresh(clientID, outcome, rawRefresh string, start time.Time) {
-	tok := "none" // no refresh_token in the request
-	if rawRefresh != "" {
-		tok = hashToken(rawRefresh)[:8]
+// refreshLog is one refresh request's log line. The handler fills in what it
+// knows while it holds s.mu and prints after releasing it. A field left empty
+// is logged as "-".
+//
+// Only short digests of tokens are logged (enough to correlate a retry with
+// its first attempt, and to chain each request's successor to the next
+// request's token), never the tokens. duration includes lock wait and the
+// write to disk, so a large value points at a slow disk or lock contention,
+// for example right after the host wakes.
+type refreshLog struct {
+	clientID   string
+	outcome    string
+	rawRefresh string
+	start      time.Time
+	status     int
+
+	family         string // chain id of the presented token, "-" if unknown
+	successor      string // digest of the refresh token returned (or that a retry would return)
+	tokenAge       string // ms since the presented token was issued
+	sinceRotated   string // ms since the presented token was replaced, "-" if it was not
+	successorState string // new, current, redeemed, missing or -
+	at             string // digest of the access token returned
+	tokenClient    string // owner of the presented token, only for client_mismatch
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
 	}
-	log.Printf("oh-my-graph/auth: refresh: client_id=%q outcome=%s token=%s duration=%s",
-		clientID, outcome, tok, time.Since(start).Round(time.Millisecond))
+	return s
+}
+
+// print writes the line. The first four fields and their order are the ones
+// earlier versions logged; new fields only follow them.
+func (ev refreshLog) print(r *http.Request) {
+	tok := "none" // no refresh_token in the request
+	if ev.rawRefresh != "" {
+		tok = hashToken(ev.rawRefresh)[:8]
+	}
+	extra := ""
+	if ev.tokenClient != "" {
+		extra = fmt.Sprintf(" token_client=%q", ev.tokenClient)
+	}
+	log.Printf("oh-my-graph/auth: refresh: client_id=%q outcome=%s token=%s duration=%s family=%s successor=%s token_age_ms=%s since_rotated_ms=%s successor_state=%s at=%s status=%d%s %s",
+		clip(ev.clientID), ev.outcome, tok, time.Since(ev.start).Round(time.Millisecond),
+		dash(ev.family), dash(ev.successor), dash(ev.tokenAge), dash(ev.sinceRotated), dash(ev.successorState), dash(ev.at), ev.status, extra, reqMeta(r))
 }
 
 func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
@@ -1475,7 +1616,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		if user, _, ok := r.BasicAuth(); ok {
 			claimed = user // confidential clients identify themselves via HTTP Basic
 		}
-		logRefresh(claimed, "client_auth_failed", rawRefresh, start)
+		refreshLog{clientID: claimed, outcome: "client_auth_failed", rawRefresh: rawRefresh, start: start, status: http.StatusUnauthorized}.print(r)
 		writeOAuthError(w, http.StatusUnauthorized, errCode, desc)
 		return
 	}
@@ -1486,24 +1627,34 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	// must leave the presented token exactly as it was.
 	pair, err := newTokenPair()
 	if err != nil {
-		logRefresh(c.ID, "internal_error", rawRefresh, start)
+		refreshLog{clientID: c.ID, outcome: "internal_error", rawRefresh: rawRefresh, start: start, status: http.StatusInternalServerError}.print(r)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
 	rtHash := hashToken(rawRefresh)
 	s.mu.Lock()
+	now := time.Now()
 	old, ok := s.refreshTokens[rtHash]
-	if !ok || old.ClientID != c.ID || time.Now().After(old.ExpiresAt) {
-		outcome := "unknown_token"
+	ev := refreshLog{clientID: c.ID, rawRefresh: rawRefresh, start: start, status: http.StatusBadRequest}
+	if ok {
+		// Describe the presented token itself, even if it belongs to another
+		// client: its chain is what a log reader wants to follow.
+		ev.family = familyID(old.ClientID, connectedAtOf(old, s.clients[old.ClientID]))
+		ev.tokenAge = msSince(old.IssuedAt, now)
+		ev.sinceRotated = msSince(old.SupersededAt, now)
+	}
+	if !ok || old.ClientID != c.ID || now.After(old.ExpiresAt) {
+		ev.outcome = "unknown_token"
 		switch {
 		case ok && old.ClientID != c.ID:
-			outcome = "client_mismatch"
+			ev.outcome = "client_mismatch"
+			ev.tokenClient = old.ClientID
 		case ok:
-			outcome = "expired"
+			ev.outcome = "expired"
 		}
 		s.mu.Unlock()
-		logRefresh(c.ID, outcome, rawRefresh, start)
+		ev.print(r)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid, expired, or was issued to a different client")
 		return
 	}
@@ -1519,9 +1670,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		// A retry of a refresh that already succeeded: the client most likely
 		// never got the response, or raced itself. Answer it with the same
 		// successor instead of failing, so the connection is not written off.
-		s.replayRefreshLocked(w, c, old, pair, func(outcome string) {
-			logRefresh(c.ID, outcome, rawRefresh, start)
-		})
+		s.replayRefreshLocked(w, c, old, pair, ev, r)
 		return
 	}
 
@@ -1530,18 +1679,16 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	// registration time rather than staying "unknown" forever. connectedAt is
 	// non-zero here (a zero value would be treated as a first grant and reset
 	// the original connection time).
-	connectedAt := old.ConnectedAt
-	if connectedAt.IsZero() {
-		connectedAt = c.CreatedAt
-	}
+	connectedAt := connectedAtOf(old, c)
 	// Mint the successor before retiring the old token: if the client was
 	// revoked since it was authenticated, nothing has changed yet.
 	// Defensive: removeClientLocked deletes a client's refresh tokens under the
 	// same lock as its registration, so a token that matched above implies the
 	// client still exists and this should be unreachable.
-	if err := s.mintTokenPairLocked(pair, c.ID, old.Scope, connectedAt); err != nil {
+	if _, err := s.mintTokenPairLocked(pair, c.ID, old.Scope, connectedAt); err != nil {
 		s.mu.Unlock()
-		logRefresh(c.ID, "client_gone", rawRefresh, start)
+		ev.outcome, ev.status = "client_gone", http.StatusUnauthorized
+		ev.print(r)
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client is not registered")
 		return
 	}
@@ -1555,7 +1702,9 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort: never fail /token over disk errors
 	}
 
-	logRefresh(c.ID, "ok", rawRefresh, start)
+	ev.outcome, ev.status = "ok", http.StatusOK
+	ev.successor, ev.successorState, ev.at = digest(pair.refresh), "new", digest(pair.access)
+	ev.print(r)
 	writeTokenResponse(w, pair, scope)
 }
 
@@ -1579,14 +1728,34 @@ func replayShouldSave(lastUsed, now time.Time) bool {
 // retries cannot make every one of them rewrite the token file. A
 // replay is refused if the successor has itself been redeemed: the client
 // already holds a newer token, and answering would let a copied old token walk
-// the chain one hop per window. It reports the outcome label through
-// logOutcome just before it writes the response, so the logged duration does
-// not include writing it (as for a first redemption).
-func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refreshToken, pair tokenPair, logOutcome func(outcome string)) {
+// the chain one hop per window. It prints ev (the caller's description of the
+// presented token, completed here with the successor and the outcome) just
+// before it writes the response, so the logged duration does not include
+// writing it (as for a first redemption).
+func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refreshToken, pair tokenPair, ev refreshLog, r *http.Request) {
 	now := time.Now()
+	// Without a successor key pair.refresh is a random token that was never
+	// stored, so there is nothing to report or look up.
+	var next *refreshToken
+	var haveNext bool
+	if s.successorKey != nil {
+		next, haveNext = s.refreshTokens[hashToken(pair.refresh)]
+		ev.successor = digest(pair.refresh)
+		switch {
+		case !haveNext || next.ClientID != c.ID:
+			ev.successorState = "missing"
+		case next.superseded():
+			ev.successorState = "redeemed"
+		case now.After(next.ExpiresAt):
+			ev.successorState = "expired"
+		default:
+			ev.successorState = "current"
+		}
+	}
 	reject := func(outcome string) {
 		s.mu.Unlock()
-		logOutcome(outcome)
+		ev.outcome, ev.status = outcome, http.StatusBadRequest
+		ev.print(r)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid, expired, or was issued to a different client")
 	}
 	if s.successorKey == nil {
@@ -1597,7 +1766,7 @@ func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refr
 		reject("replay_window_over")
 		return
 	}
-	next, ok := s.refreshTokens[hashToken(pair.refresh)]
+	ok := haveNext
 	// The ClientID check is defensive: a derived successor is always minted for
 	// the predecessor's client.
 	if !ok || next.ClientID != c.ID || now.After(next.ExpiresAt) {
@@ -1610,7 +1779,7 @@ func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refr
 	}
 	save := replayShouldSave(next.LastUsedAt, now)
 	next.LastUsedAt = now // a replay is a use
-	s.mintAccessTokenLocked(pair.access, c.ID, old.Scope)
+	s.mintAccessTokenLocked(pair.access, c.ID, old.Scope, familyID(c.ID, connectedAtOf(old, c)), hashToken(pair.refresh))
 	var persistErr error
 	if save {
 		persistErr = s.persistRefreshTokensLocked()
@@ -1620,7 +1789,8 @@ func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refr
 	if persistErr != nil {
 		log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort, as for a first redemption
 	}
-	logOutcome("replayed")
+	ev.outcome, ev.status, ev.at = "replayed", http.StatusOK, digest(pair.access)
+	ev.print(r)
 	writeTokenResponse(w, pair, scope)
 }
 
@@ -1656,15 +1826,16 @@ func newTokenPair() (tokenPair, error) {
 // storing nothing, if the client is no longer registered: callers authenticate
 // the client in an earlier critical section, so a revoke landing in between
 // must not still mint (and persist) a fresh token pair.
-func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, connectedAt time.Time) error {
+func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, connectedAt time.Time) (family string, err error) {
 	if _, ok := s.clients[clientID]; !ok {
-		return errors.New("client is not registered")
+		return "", errors.New("client is not registered")
 	}
 	now := time.Now()
 	if connectedAt.IsZero() {
 		connectedAt = now
 	}
-	s.mintAccessTokenLocked(pair.access, clientID, scope)
+	family = familyID(clientID, connectedAt)
+	s.mintAccessTokenLocked(pair.access, clientID, scope, family, hashToken(pair.refresh))
 	// Store the token hashed, not raw -- see hashToken's doc comment. Only
 	// the response body ever carries the raw value; from here on the
 	// server (memory and disk alike) only ever holds its SHA-256 digest.
@@ -1677,29 +1848,42 @@ func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, con
 		LastUsedAt:  now, // the grant that minted this token is itself a use
 		Nonce:       pair.nonce,
 	}
-	return nil
+	return family, nil
 }
 
-// mintAccessTokenLocked stores a new access token. The caller must hold s.mu.
-func (s *Server) mintAccessTokenLocked(access, clientID, scope string) {
-	s.tokens[access] = &accessToken{ClientID: clientID, Scope: scope, ExpiresAt: time.Now().Add(accessTokenTTL)}
+// mintAccessTokenLocked stores a new access token. family and refreshHash
+// record which refresh-token chain and token it was issued with (log fields
+// only). The caller must hold s.mu.
+func (s *Server) mintAccessTokenLocked(access, clientID, scope, family, refreshHash string) {
+	now := time.Now()
+	s.tokens[access] = &accessToken{
+		ClientID:    clientID,
+		Scope:       scope,
+		ExpiresAt:   now.Add(accessTokenTTL),
+		Family:      family,
+		RefreshHash: refreshHash,
+		IssuedAt:    now,
+	}
 }
 
 // issueTokenPair mints an access/refresh pair for clientID on a first grant
 // (authorization code). The pair is stored and persisted in one critical
-// section.
-func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
+// section. It answers the client itself and returns the pair and the new
+// chain's family id for the caller's log line; ok is false when it answered
+// with an error instead.
+func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string) (family string, pair tokenPair, ok bool) {
 	pair, err := newTokenPair()
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return "", tokenPair{}, false
 	}
 
 	s.mu.Lock()
-	if err := s.mintTokenPairLocked(pair, clientID, scope, time.Time{}); err != nil {
+	family, err = s.mintTokenPairLocked(pair, clientID, scope, time.Time{})
+	if err != nil {
 		s.mu.Unlock()
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client is not registered")
-		return
+		return "", tokenPair{}, false
 	}
 	persistErr := s.persistRefreshTokensLocked()
 	s.mu.Unlock()
@@ -1708,6 +1892,7 @@ func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string) {
 	}
 
 	writeTokenResponse(w, pair, scope)
+	return family, pair, true
 }
 
 func writeTokenResponse(w http.ResponseWriter, pair tokenPair, scope string) {
