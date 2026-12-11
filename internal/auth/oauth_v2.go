@@ -625,7 +625,7 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 		const prefix = "Bearer "
 		authz := r.Header.Get("Authorization")
 		if !strings.HasPrefix(authz, prefix) {
-			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: missing/malformed Authorization header (%s) %s", r.Method, clip(r.URL.Path), describeAuthz(authz), reqMeta(r))
+			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: missing/malformed Authorization header (%s) %s", clip(r.Method), clip(r.URL.Path), describeAuthz(authz), reqMeta(r))
 			s.unauthorized(w)
 			return
 		}
@@ -655,7 +655,7 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 			if ok {
 				who = fmt.Sprintf(" client_id=%q at=%s family=%s expired_ago_ms=%s", known.clientID, digest(tok), dash(known.family), known.expiredAgo)
 			}
-			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: token known=%v expired=%v%s %s", r.Method, clip(r.URL.Path), ok, expired, who, reqMeta(r))
+			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: token known=%v expired=%v%s %s", clip(r.Method), clip(r.URL.Path), ok, expired, who, reqMeta(r))
 			s.unauthorized(w)
 			return
 		}
@@ -846,7 +846,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("oh-my-graph/auth: register: client_name=%q redirect_uris=%s token_endpoint_auth_method=%q software_id=%q software_version=%q %s",
-		clip(req.ClientName), clip(fmt.Sprintf("%q", req.RedirectURIs)), clip(req.TokenEndpointAuthMethod),
+		clip(req.ClientName), quoteList(req.RedirectURIs), clip(req.TokenEndpointAuthMethod),
 		logJSONValue(req.SoftwareID), logJSONValue(req.SoftwareVersion), reqMeta(r))
 	if len(req.RedirectURIs) == 0 {
 		log.Printf("oh-my-graph/auth: register: rejected: no redirect_uris %s", reqMeta(r))
@@ -1468,7 +1468,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	case "refresh_token":
 		s.handleRefreshTokenGrant(w, r)
 	default:
-		log.Printf("oh-my-graph/auth: token: unsupported grant_type=%q", grantType)
+		log.Printf("oh-my-graph/auth: token: unsupported grant_type=%q", clip(grantType))
 		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "supported grant types: authorization_code, refresh_token")
 	}
 }
@@ -1514,7 +1514,7 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 	form := r.PostForm
 	c, errCode, desc := s.authenticateClient(r, form)
 	if errCode != "" {
-		log.Printf("oh-my-graph/auth: token authorization_code: client auth failed for client_id=%q: %s", form.Get("client_id"), desc)
+		log.Printf("oh-my-graph/auth: token authorization_code: client auth failed for client_id=%q: %s", clip(form.Get("client_id")), desc)
 		writeOAuthError(w, http.StatusUnauthorized, errCode, desc)
 		return
 	}
@@ -1533,7 +1533,7 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if ac.ClientID != c.ID || ac.RedirectURI != form.Get("redirect_uri") {
-		log.Printf("oh-my-graph/auth: token authorization_code: mismatch: code.client_id=%s got=%s code.redirect_uri=%q got=%q", ac.ClientID, c.ID, ac.RedirectURI, form.Get("redirect_uri"))
+		log.Printf("oh-my-graph/auth: token authorization_code: mismatch: code.client_id=%s got=%s code.redirect_uri=%q got=%q", ac.ClientID, c.ID, clip(ac.RedirectURI), clip(form.Get("redirect_uri")))
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id or redirect_uri mismatch")
 		return
 	}

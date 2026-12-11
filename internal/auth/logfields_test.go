@@ -90,3 +90,27 @@ func TestMsSince(t *testing.T) {
 		t.Fatalf("msSince = %q, want 1500", got)
 	}
 }
+
+func TestClipNeverReturnsEmptyForLongInput(t *testing.T) {
+	for _, in := range []string{strings.Repeat("\x80", 300), strings.Repeat("\xff", 300)} {
+		if got := clip(in); len(got) < logFieldMax-3 || len(got) > logFieldMax {
+			t.Fatalf("clip of invalid bytes returned %d bytes", len(got))
+		}
+	}
+}
+
+func TestQuoteList(t *testing.T) {
+	if got := quoteList([]string{"a", "b"}); got != `["a" "b"]` {
+		t.Fatalf("short list = %s", got)
+	}
+	if got := quoteList(nil); got != `[]` {
+		t.Fatalf("empty list = %s", got)
+	}
+	got := quoteList([]string{"1", "2", "3", "4", "5", "6", "7"})
+	if got != `["1" "2" "3" "4" "5" "…2 more"]` {
+		t.Fatalf("long list = %s", got)
+	}
+	if long := quoteList([]string{strings.Repeat("x", 500)}); len(long) > logFieldMax+10 {
+		t.Fatalf("entry not clipped: %d bytes", len(long))
+	}
+}

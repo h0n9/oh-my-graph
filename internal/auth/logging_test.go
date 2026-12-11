@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -867,13 +868,16 @@ func TestPersistedFilesKeepTheirFields(t *testing.T) {
 	if len(tokens) != 2 {
 		t.Fatalf("want a superseded and a current token, got %d", len(tokens))
 	}
-	allowed := map[string]bool{"ClientID": true, "Scope": true, "ExpiresAt": true, "ConnectedAt": true,
-		"IssuedAt": true, "LastUsedAt": true, "SupersededAt": true, "Nonce": true}
+	// The exact set: nothing added by the logging, nothing lost.
+	want := []string{"ClientID", "ConnectedAt", "ExpiresAt", "IssuedAt", "LastUsedAt", "Nonce", "Scope", "SupersededAt"}
 	for h, rt := range tokens {
+		var got []string
 		for k := range rt {
-			if !allowed[k] {
-				t.Errorf("token %s: unexpected persisted field %q", h[:8], k)
-			}
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("token %s: persisted fields %v, want %v", h[:8], got, want)
 		}
 	}
 
@@ -930,5 +934,138 @@ func TestRegisterLogsQuoteAuthMethodAndFailureCallers(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A confidential client's secret and an authorization code are credentials:
+// neither may reach the log, whether the request succeeds or fails.
+func TestNoClientSecretOrAuthCodeInLog(t *testing.T) {
+	srv := newBareServer(t)
+	buf := captureLog(t)
+
+	const redirectURI = "http://client.example/callback"
+	raw, _ := json.Marshal(map[string]any{
+		"client_name": "c", "redirect_uris": []string{redirectURI},
+		"token_endpoint_auth_method": "client_secret_basic",
+	})
+	rec := httptest.NewRecorder()
+	srv.handleRegister(rec, httptest.NewRequest(http.MethodPost, "/register", bytes.NewReader(raw)))
+	var reg struct {
+		ClientID string `json:"client_id"`
+		Secret   string `json:"client_secret"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &reg); err != nil || reg.Secret == "" {
+		t.Fatalf("register: %v %q", err, rec.Body.String())
+	}
+
+	const code = "authorization-code-value-1234567890"
+	verifier := oauth2.GenerateVerifier()
+	post := func(user, pass string, form url.Values) {
+		req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+		}
+		srv.handleToken(httptest.NewRecorder(), req)
+	}
+	seed := func() {
+		srv.mu.Lock()
+		srv.codes[code] = &authCode{ClientID: reg.ClientID, RedirectURI: redirectURI,
+			CodeChallenge: oauth2.S256ChallengeFromVerifier(verifier), CodeChallengeMethod: "S256",
+			ExpiresAt: time.Now().Add(time.Minute)}
+		srv.mu.Unlock()
+	}
+	form := func() url.Values {
+		return url.Values{"grant_type": {"authorization_code"}, "code": {code},
+			"redirect_uri": {redirectURI}, "code_verifier": {verifier}}
+	}
+	seed()
+	post(reg.ClientID, "wrong-secret-value-0987654321", form()) // client auth fails
+	seed()
+	post(reg.ClientID, reg.Secret, form()) // succeeds
+	post(reg.ClientID, reg.Secret, form()) // code already used
+	bad := form()
+	bad.Set("redirect_uri", "http://other.example/cb")
+	seed()
+	post(reg.ClientID, reg.Secret, bad) // mismatch
+
+	out := buf.String()
+	if !strings.Contains(out, "success for client_id") {
+		t.Fatalf("flow did not reach the success line: %q", out)
+	}
+	for _, secret := range []string{reg.Secret, "wrong-secret-value-0987654321", code, verifier} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("credential %q... appeared in the log", secret[:6])
+		}
+	}
+}
+
+func TestLongCallerValuesAreClippedOnNeighbouringLines(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	id, redirectURI := registerClient(t, ts.URL)
+	long := strings.Repeat("z", 600)
+	buf := captureLog(t)
+
+	// unsupported grant_type, client auth failure, redirect_uri mismatch
+	post := func(form url.Values) {
+		req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		srv.handleToken(httptest.NewRecorder(), req)
+	}
+	post(url.Values{"grant_type": {long}})
+	post(url.Values{"grant_type": {"authorization_code"}, "client_id": {long}})
+	verifier := oauth2.GenerateVerifier()
+	srv.mu.Lock()
+	srv.codes["c"] = &authCode{ClientID: id, RedirectURI: redirectURI, CodeChallenge: oauth2.S256ChallengeFromVerifier(verifier),
+		CodeChallengeMethod: "S256", ExpiresAt: time.Now().Add(time.Minute)}
+	srv.mu.Unlock()
+	post(url.Values{"grant_type": {"authorization_code"}, "client_id": {id}, "code": {"c"},
+		"redirect_uri": {long}, "code_verifier": {verifier}})
+
+	if strings.Contains(buf.String(), strings.Repeat("z", 250)) {
+		t.Fatalf("a long caller value reached the log unclipped: %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), "unsupported grant_type") || !strings.Contains(buf.String(), "mismatch") {
+		t.Fatalf("expected lines missing: %q", buf.String())
+	}
+}
+
+func TestBearerRejectionClipsMethod(t *testing.T) {
+	srv := newBareServer(t)
+	h := srv.RequireBearer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	buf := captureLog(t)
+	for _, authz := range []string{"", "Bearer unknown-token"} {
+		buf.Reset()
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		req.Method = strings.Repeat("M", 500)
+		if authz != "" {
+			req.Header.Set("Authorization", authz)
+		}
+		h.ServeHTTP(httptest.NewRecorder(), req)
+		if strings.Contains(buf.String(), strings.Repeat("M", 250)) || !strings.Contains(buf.String(), "bearer: rejected") {
+			t.Fatalf("method not clipped (%q): %q", authz, buf.String())
+		}
+	}
+}
+
+func TestRegisterLogsLongRedirectURIsWellFormed(t *testing.T) {
+	srv := newBareServer(t)
+	buf := captureLog(t)
+	var uris []string
+	for i := 0; i < 20; i++ {
+		uris = append(uris, "http://client.example/"+strings.Repeat("a", 300)+"\\")
+	}
+	raw, _ := json.Marshal(map[string]any{"client_name": "c", "redirect_uris": uris})
+	srv.handleRegister(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/register", bytes.NewReader(raw)))
+	l := strings.SplitN(buf.String(), "\n", 2)[0]
+	i := strings.Index(l, "redirect_uris=")
+	j := strings.Index(l, " token_endpoint_auth_method=")
+	field := l[i+len("redirect_uris=") : j]
+	// %q of a []string prints space-separated quoted entries in brackets.
+	if !strings.HasPrefix(field, `["`) || !strings.HasSuffix(field, `"]`) {
+		t.Fatalf("redirect_uris field is not a closed list: %q", field)
+	}
+	if !strings.HasSuffix(field, ` "…15 more"]`) || strings.Count(field, `" "`) != maxLoggedList {
+		t.Fatalf("want %d entries and a 15 more marker: %q", maxLoggedList, field)
 	}
 }

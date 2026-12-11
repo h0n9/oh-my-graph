@@ -33,18 +33,37 @@ func digestOfHash(hash string) string {
 	return hash[:8]
 }
 
-// clip cuts s to at most logFieldMax bytes, backing up to a rune boundary so a
-// multi-byte character is not split. Invalid bytes already in s are kept: %q
-// shows them as escapes.
+// clip cuts s to at most logFieldMax bytes, backing up at most to the start of
+// the rune it would split, so a multi-byte character is not cut in half.
+// Invalid bytes already in s are kept: %q shows them as escapes.
 func clip(s string) string {
 	if len(s) <= logFieldMax {
 		return s
 	}
 	n := logFieldMax
-	for n > 0 && !utf8.RuneStart(s[n]) {
+	for back := 0; back < utf8.UTFMax-1 && n > 0 && !utf8.RuneStart(s[n]); back++ {
 		n--
 	}
 	return s[:n]
+}
+
+// maxLoggedList is how many entries of a caller-supplied list are logged.
+const maxLoggedList = 5
+
+// quoteList formats items like %q of a []string, but logs at most
+// maxLoggedList entries, each clipped, and ends with a "…N more" entry when
+// some were left out. Clipping each entry instead of the whole text keeps every
+// quote closed, so the field stays well formed.
+func quoteList(items []string) string {
+	shown := make([]string, 0, maxLoggedList+1)
+	for i, it := range items {
+		if i == maxLoggedList {
+			shown = append(shown, fmt.Sprintf("…%d more", len(items)-maxLoggedList))
+			break
+		}
+		shown = append(shown, clip(it))
+	}
+	return fmt.Sprintf("%q", shown)
 }
 
 // reqMeta returns the request details every event line ends with. All three
