@@ -1152,3 +1152,169 @@ func TestLoginLogLineUnchangedForNormalNext(t *testing.T) {
 		t.Errorf("log line changed: want %q in %q", want, buf.String())
 	}
 }
+
+// authorizeRequest sends one /authorize request. GET values go in the query,
+// POST values in the form body (the handler ignores the query for POST).
+func authorizeRequest(srv *Server, method string, v url.Values) *httptest.ResponseRecorder {
+	var req *http.Request
+	if method == http.MethodGet {
+		req = httptest.NewRequest(http.MethodGet, "/authorize?"+v.Encode(), nil)
+	} else {
+		req = httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(v.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	rec := httptest.NewRecorder()
+	srv.handleAuthorize(rec, req)
+	return rec
+}
+
+// Each field gets its own filler byte, so a failure names the value whose
+// clip was removed.
+func longAuthorizeValues() url.Values {
+	return url.Values{
+		"client_id":             {strings.Repeat("c", 600)},
+		"redirect_uri":          {"http://client.example/" + strings.Repeat("r", 600)},
+		"response_type":         {strings.Repeat("t", 600)},
+		"code_challenge_method": {strings.Repeat("m", 600)},
+		"state":                 {strings.Repeat("s", 600)},
+	}
+}
+
+func TestAuthorizeLogClipsCallerValues(t *testing.T) {
+	srv := newBareServer(t)
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		buf := captureLog(t)
+		rec := authorizeRequest(srv, method, longAuthorizeValues())
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: unknown client must still be 400, got %d", method, rec.Code)
+		}
+		out := buf.String()
+		// The request line and the rejected line both carry the clipped values.
+		wantClipped := []string{
+			`client_id="` + strings.Repeat("c", logFieldMax) + `"`,
+			`state="` + strings.Repeat("s", logFieldMax) + `"`,
+		}
+		if method == http.MethodGet {
+			wantClipped = append(wantClipped,
+				`response_type="`+strings.Repeat("t", logFieldMax)+`"`,
+				`code_challenge_method="`+strings.Repeat("m", logFieldMax)+`"`)
+		}
+		for _, want := range wantClipped {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: log lacks the clipped value %.40q...: %q", method, want, out)
+			}
+		}
+		if !strings.Contains(out, `rejected client_id="`+strings.Repeat("c", logFieldMax)+`":`) {
+			t.Errorf("%s: rejected line lacks the clipped client_id: %q", method, out)
+		}
+		if !strings.Contains(out, "http://client.example/"+strings.Repeat("r", logFieldMax-len("http://client.example/"))+`"`) {
+			t.Errorf("%s: log lacks the clipped redirect_uri: %q", method, out)
+		}
+		for _, filler := range []string{"c", "r", "t", "m", "s"} {
+			if strings.Contains(out, strings.Repeat(filler, logFieldMax+1)) {
+				t.Errorf("%s: a value of %q reached the log longer than %d bytes", method, filler, logFieldMax)
+			}
+		}
+	}
+}
+
+// For a registered client the rejected line shows the short real id, so this
+// exercises the redirect path: a long state and redirect_uri are logged clipped
+// but the error redirect still carries them unclipped.
+func TestAuthorizeRedirectKeepsFullValuesWhileLogClips(t *testing.T) {
+	srv := newBareServer(t)
+	redirectURI := "http://client.example/" + strings.Repeat("r", 600)
+	addClient(srv, "c1", "Client", time.Now())
+	srv.mu.Lock()
+	srv.clients["c1"].RedirectURIs = []string{redirectURI}
+	srv.mu.Unlock()
+	state := strings.Repeat("s", 600)
+
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		buf := captureLog(t)
+		v := url.Values{"client_id": {"c1"}, "redirect_uri": {redirectURI}, "state": {state},
+			"response_type": {"token"}, "code_challenge_method": {"S256"}, "code_challenge": {"x"}}
+		rec := authorizeRequest(srv, method, v)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("%s: status %d, want a redirect", method, rec.Code)
+		}
+		loc := rec.Header().Get("Location")
+		if !strings.Contains(loc, "error=unsupported_response_type") || !strings.Contains(loc, "state="+state) || !strings.HasPrefix(loc, redirectURI) {
+			t.Errorf("%s: redirect changed: %.120s...", method, loc)
+		}
+		if out := buf.String(); strings.Contains(out, strings.Repeat("s", logFieldMax+1)) ||
+			strings.Contains(out, strings.Repeat("r", logFieldMax+1)) ||
+			!strings.Contains(out, `rejected client_id="c1": unsupported_response_type`) {
+			t.Errorf("%s: log not clipped or rejected line missing: %q", method, out)
+		}
+	}
+}
+
+// Normal-sized values must log exactly what they always did.
+func TestAuthorizeLogLinesUnchangedForNormalValues(t *testing.T) {
+	srv := newBareServer(t)
+	v := url.Values{"client_id": {"unknown-client"}, "redirect_uri": {"http://client.example/cb"},
+		"response_type": {"code"}, "code_challenge_method": {"S256"}, "state": {"abc"}}
+
+	buf := captureLog(t)
+	authorizeRequest(srv, http.MethodGet, v)
+	for _, want := range []string{
+		`oh-my-graph/auth: authorize GET: client_id="unknown-client" redirect_uri="http://client.example/cb" response_type="code" code_challenge_method="S256" state="abc"` + "\n",
+		`oh-my-graph/auth: authorize GET: rejected client_id="unknown-client": invalid_client (unknown client_id) mustNotRedirect=true` + "\n",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("GET log changed: want %q in %q", want, buf.String())
+		}
+	}
+
+	buf.Reset()
+	authorizeRequest(srv, http.MethodPost, v)
+	for _, want := range []string{
+		`oh-my-graph/auth: authorize POST: client_id="unknown-client" redirect_uri="http://client.example/cb" state="abc"` + "\n",
+		`oh-my-graph/auth: authorize POST: rejected client_id="unknown-client": invalid_client (unknown client_id) mustNotRedirect=true` + "\n",
+	} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("POST log changed: want %q in %q", want, buf.String())
+		}
+	}
+}
+
+// A successful POST with long values: the log is clipped, but the stored code
+// and the redirect carry the full redirect_uri and state.
+func TestAuthorizeSuccessKeepsFullValuesWhileLogClips(t *testing.T) {
+	srv := newBareServer(t)
+	redirectURI := "http://client.example/" + strings.Repeat("r", 600)
+	addClient(srv, "c1", "Client", time.Now())
+	srv.mu.Lock()
+	srv.clients["c1"].RedirectURIs = []string{redirectURI}
+	srv.mu.Unlock()
+	state := strings.Repeat("s", 600)
+	buf := captureLog(t)
+
+	rec := authorizeRequest(srv, http.MethodPost, url.Values{
+		"client_id": {"c1"}, "redirect_uri": {redirectURI}, "state": {state}, "response_type": {"code"},
+		"code_challenge_method": {"S256"}, "code_challenge": {"challenge"}, "passphrase": {"pw"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, body %.200q", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); !strings.Contains(body, redirectURI) || !strings.Contains(body, "state="+state) {
+		t.Errorf("success page lacks the full redirect_uri or state")
+	}
+	srv.mu.Lock()
+	var stored []string
+	for _, ac := range srv.codes {
+		stored = append(stored, ac.RedirectURI)
+	}
+	srv.mu.Unlock()
+	if len(stored) != 1 || stored[0] != redirectURI {
+		t.Errorf("stored code does not carry the full redirect_uri: %d codes", len(stored))
+	}
+	out := buf.String()
+	if strings.Contains(out, strings.Repeat("s", logFieldMax+1)) || strings.Contains(out, strings.Repeat("r", logFieldMax+1)) {
+		t.Errorf("a long value reached the log: %q", out)
+	}
+	if !strings.Contains(out, `issued code for client_id="c1"`) {
+		t.Errorf("success line missing: %q", out)
+	}
+}
