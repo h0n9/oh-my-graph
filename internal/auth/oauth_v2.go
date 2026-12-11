@@ -1161,10 +1161,11 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		p := parseAuthorizeParams(r.URL.Query())
-		log.Printf("oh-my-graph/auth: authorize GET: client_id=%q redirect_uri=%q response_type=%q code_challenge_method=%q state=%q", p.ClientID, p.RedirectURI, p.ResponseType, p.CodeChallengeMethod, p.State)
+		log.Printf("oh-my-graph/auth: authorize GET: client_id=%q redirect_uri=%q response_type=%q code_challenge_method=%q state=%q",
+			clip(p.ClientID), clip(p.RedirectURI), clip(p.ResponseType), clip(p.CodeChallengeMethod), clip(p.State))
 		c, mustNotRedirect, errCode, errDesc := s.validateAuthorizeParams(p)
 		if errCode != "" {
-			log.Printf("oh-my-graph/auth: authorize GET: rejected client_id=%q: %s (%s) mustNotRedirect=%v", p.ClientID, errCode, errDesc, mustNotRedirect)
+			log.Printf("oh-my-graph/auth: authorize GET: rejected client_id=%q: %s (%s) mustNotRedirect=%v", clip(p.ClientID), errCode, errDesc, mustNotRedirect)
 			if mustNotRedirect {
 				http.Error(w, errDesc, http.StatusBadRequest)
 				return
@@ -1181,10 +1182,10 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p := parseAuthorizeParams(r.PostForm)
-		log.Printf("oh-my-graph/auth: authorize POST: client_id=%q redirect_uri=%q state=%q", p.ClientID, p.RedirectURI, p.State)
+		log.Printf("oh-my-graph/auth: authorize POST: client_id=%q redirect_uri=%q state=%q", clip(p.ClientID), clip(p.RedirectURI), clip(p.State))
 		c, mustNotRedirect, errCode, errDesc := s.validateAuthorizeParams(p)
 		if errCode != "" {
-			log.Printf("oh-my-graph/auth: authorize POST: rejected client_id=%q: %s (%s) mustNotRedirect=%v", p.ClientID, errCode, errDesc, mustNotRedirect)
+			log.Printf("oh-my-graph/auth: authorize POST: rejected client_id=%q: %s (%s) mustNotRedirect=%v", clip(p.ClientID), errCode, errDesc, mustNotRedirect)
 			if mustNotRedirect {
 				http.Error(w, errDesc, http.StatusBadRequest)
 				return
