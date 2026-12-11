@@ -815,6 +815,11 @@ type registerRequest struct {
 	ClientName              string   `json:"client_name"`
 	RedirectURIs            []string `json:"redirect_uris"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+
+	// RFC 7591 software_id and software_version. Decoded for the log only:
+	// they are neither stored nor echoed in the response.
+	SoftwareID      string `json:"software_id"`
+	SoftwareVersion string `json:"software_version"`
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -829,7 +834,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "malformed JSON body")
 		return
 	}
-	log.Printf("oh-my-graph/auth: register: client_name=%q redirect_uris=%q token_endpoint_auth_method=%q", req.ClientName, req.RedirectURIs, req.TokenEndpointAuthMethod)
+	log.Printf("oh-my-graph/auth: register: client_name=%q redirect_uris=%q token_endpoint_auth_method=%q software_id=%q software_version=%q %s",
+		req.ClientName, req.RedirectURIs, req.TokenEndpointAuthMethod, clip(req.SoftwareID), clip(req.SoftwareVersion), reqMeta(r))
 	if len(req.RedirectURIs) == 0 {
 		log.Printf("oh-my-graph/auth: register: rejected: no redirect_uris")
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris is required")
@@ -891,7 +897,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		log.Printf("oh-my-graph/auth: register: %v", err) // best-effort
 	}
 
-	log.Printf("oh-my-graph/auth: register: issued client_id=%s auth_method=%s", clientID, authMethod)
+	log.Printf("oh-my-graph/auth: register: issued client_id=%s auth_method=%s software_id=%q software_version=%q %s",
+		clientID, authMethod, clip(req.SoftwareID), clip(req.SoftwareVersion), reqMeta(r))
 	writeJSON(w, http.StatusCreated, resp)
 }
 

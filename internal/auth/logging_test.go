@@ -718,3 +718,98 @@ func TestNoRawTokenInAnyLogLine(t *testing.T) {
 		t.Fatalf("flow did not exercise the bearer lines: %q", out)
 	}
 }
+
+func TestRegisterLogsCallerAndSoftwareWithoutChangingResponse(t *testing.T) {
+	srv := newBareServer(t)
+	register := func(extra map[string]any) (int, map[string]any) {
+		body := map[string]any{
+			"client_name":                "test-client",
+			"redirect_uris":              []string{"http://client.example/callback"},
+			"token_endpoint_auth_method": "none",
+		}
+		for k, v := range extra {
+			body[k] = v
+		}
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/register", bytes.NewReader(raw))
+		req.Header.Set("User-Agent", "Claude-Code/2.0\nforged")
+		req.Header.Set("X-Forwarded-For", "203.0.113.50")
+		rec := httptest.NewRecorder()
+		srv.handleRegister(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	buf := captureLog(t)
+	_, plain := register(nil)
+	buf.Reset()
+	status, withSoftware := register(map[string]any{"software_id": "claude-code", "software_version": "2.0.1"})
+	if status != http.StatusCreated {
+		t.Fatalf("status %d", status)
+	}
+	if strings.Count(buf.String(), "\n") != 2 { // the request line and the issued line
+		t.Fatalf("a header split the log: %q", buf.String())
+	}
+	l := onlyLine(t, buf, "register: issued")
+	wantField(t, l, "client_id", withSoftware["client_id"].(string))
+	wantField(t, l, "software_id", "claude-code")
+	wantField(t, l, "software_version", "2.0.1")
+	wantField(t, l, "xff", "203.0.113.50")
+	wantField(t, l, "ua", `Claude-Code/2.0\nforged`)
+
+	// software_id/version change the log only, not the response.
+	if len(plain) != len(withSoftware) {
+		t.Fatalf("response keys differ: %v vs %v", plain, withSoftware)
+	}
+	for k := range plain {
+		if _, ok := withSoftware[k]; !ok {
+			t.Errorf("response lost key %q", k)
+		}
+	}
+}
+
+// The log-only fields must not leak into what is persisted: the decrypted
+// token file and the clients file keep exactly the fields they had before.
+func TestPersistedFilesKeepTheirFields(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	srv, ts := newTestHTTPServerWithConfig(t, cfg)
+	owner, refresh := connectedClient(t, srv, ts)
+	refreshRequest(t, srv, owner, refresh) // leaves a superseded and a current token
+
+	raw, err := os.ReadFile(cfg.RefreshTokensFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saltLen := len(srv.encSalt)
+	plain, err := decryptBlob(srv.encKey, refreshTokensAAD, raw[saltLen:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokens map[string]map[string]any
+	if err := json.Unmarshal(plain, &tokens); err != nil {
+		t.Fatal(err)
+	}
+	if len(tokens) != 2 {
+		t.Fatalf("want a superseded and a current token, got %d", len(tokens))
+	}
+	allowed := map[string]bool{"ClientID": true, "Scope": true, "ExpiresAt": true, "ConnectedAt": true,
+		"IssuedAt": true, "LastUsedAt": true, "SupersededAt": true, "Nonce": true}
+	for h, rt := range tokens {
+		for k := range rt {
+			if !allowed[k] {
+				t.Errorf("token %s: unexpected persisted field %q", h[:8], k)
+			}
+		}
+	}
+
+	clients, err := os.ReadFile(cfg.ClientsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"family", "Family", "software", "Software", "generation", "Generation"} {
+		if bytes.Contains(clients, []byte(field)) {
+			t.Errorf("clients file contains %q", field)
+		}
+	}
+}
