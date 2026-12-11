@@ -989,11 +989,22 @@ func TestNoClientSecretOrAuthCodeInLog(t *testing.T) {
 	seed()
 	post(reg.ClientID, reg.Secret, bad) // mismatch
 
+	// A wrong verifier fails PKCE: the line that handles it must not echo the
+	// verifier it was given.
+	const wrongVerifier = "wrong-verifier-value-abcdefghijklmnopqrstuvwxyz"
+	seed()
+	wrong := form()
+	wrong.Set("code_verifier", wrongVerifier)
+	post(reg.ClientID, reg.Secret, wrong)
+	if !strings.Contains(buf.String(), "PKCE verification failed") {
+		t.Fatalf("PKCE failure path not exercised: %q", buf.String())
+	}
+
 	out := buf.String()
 	if !strings.Contains(out, "success for client_id") {
 		t.Fatalf("flow did not reach the success line: %q", out)
 	}
-	for _, secret := range []string{reg.Secret, "wrong-secret-value-0987654321", code, verifier} {
+	for _, secret := range []string{reg.Secret, "wrong-secret-value-0987654321", code, verifier, wrongVerifier} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("credential %q... appeared in the log", secret[:6])
 		}

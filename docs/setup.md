@@ -113,7 +113,7 @@ The first four fields are the original ones (`token` is a short digest of the pr
 - `token_age_ms` is how long ago the presented token was issued. `since_rotated_ms` is how long ago it was replaced, or `-` if it never was. `token_age_ms` is also `-` for a token loaded from a file written before the server recorded issue times.
 - `successor_state` is `new` for a first use, `current` when the successor exists and has not been used yet, `redeemed` when it has been used, `expired` when it exists but has expired, `missing` when the server no longer has it, and `-` when it does not apply.
 - `at` is the digest of the access token returned. `status` is the HTTP status of the reply.
-- `remote`, `xff` and `ua` are the caller's TCP address, `X-Forwarded-For` header and `User-Agent`, each cut at 200 bytes. Behind a proxy `remote` is the proxy, so use `xff` to tell callers apart. `client_mismatch` lines also carry `token_client`, the client the token really belongs to.
+- `remote`, `xff` and `ua` are the caller's TCP address, `X-Forwarded-For` header and `User-Agent`, each cut at 200 bytes of the original value, counted before quoting, so an escaped value can take more space in the log. Behind a proxy `remote` is the proxy, so use `xff` to tell callers apart. `client_mismatch` lines also carry `token_client`, the client the token really belongs to.
 
 Every other auth line that involves a caller (`register:`, `token authorization_code: success`, `bearer:`) ends with the same `remote`, `xff` and `ua`. Raw tokens never appear in the log, only the 8-character digests above.
 
