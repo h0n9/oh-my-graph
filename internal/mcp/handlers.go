@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/h0n9/oh-my-graph/internal/graph"
@@ -11,11 +12,20 @@ import (
 
 type handlerFunc func(params json.RawMessage) (any, *RPCError)
 
-const maxNodesSinceLimit = 1000
+const maxNodesSinceLimit = 250
 const maxNeighborsLimit = 200
 const maxHubNodesLimit = 50
 const maxTagSearchLimit = 200
 const maxListTagsLimit = 1000
+
+// defaultNodesSinceTypes is what read_nodes_since_cursor and
+// read_nodes_since_date return when types is omitted.
+var defaultNodesSinceTypes = []graph.NodeType{
+	graph.NodeTypeFinding,
+	graph.NodeTypeDecision,
+	graph.NodeTypeQuestion,
+	graph.NodeTypeBlocker,
+}
 
 func callToolResult(text string) *CallToolResult {
 	return &CallToolResult{Content: []Content{{Type: "text", Text: text}}}
@@ -72,18 +82,18 @@ func parseNodesSinceLimit(p *int) (int, *RPCError) {
 		return 100, nil
 	}
 	if *p <= 0 || *p > maxNodesSinceLimit {
-		return 0, &RPCError{Code: -32602, Message: "invalid params: limit must be between 1 and 1000"}
+		return 0, &RPCError{Code: -32602, Message: fmt.Sprintf("invalid params: limit must be between 1 and %d", maxNodesSinceLimit)}
 	}
 	return *p, nil
 }
 
 // parseNodesSinceTypes validates the shared types param used by both
 // read_nodes_since_cursor and read_nodes_since_date, defaulting to
-// []NodeType{finding} when omitted, or no filtering (nil) when types
-// contains "*".
+// a copy of defaultNodesSinceTypes when omitted, or no filtering (nil) when
+// types contains "*".
 func parseNodesSinceTypes(p *[]string) ([]graph.NodeType, *RPCError) {
 	if p == nil {
-		return []graph.NodeType{graph.NodeTypeFinding}, nil
+		return slices.Clone(defaultNodesSinceTypes), nil
 	}
 	for _, t := range *p {
 		if t == "*" {
@@ -380,7 +390,7 @@ func listTagsHandler(mgr *graph.Manager) handlerFunc {
 		limit := 100
 		if p.Limit != nil {
 			if *p.Limit < 1 || *p.Limit > maxListTagsLimit {
-				return nil, &RPCError{Code: -32602, Message: "invalid params: limit must be between 1 and 1000"}
+				return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("invalid params: limit must be between 1 and %d", maxListTagsLimit)}
 			}
 			limit = *p.Limit
 		}

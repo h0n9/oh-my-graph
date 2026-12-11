@@ -35,8 +35,8 @@ func (s *Server) registerTools() {
 
 	register("list_topics", "List active and archived topic names; use get_topic to check archive status", listTopicsSchema, listTopicsHandler(s.manager))
 	register("get_topic", "Get the last cursor, node count, and edge count for an active topic, or archived: true for an archived topic", getTopicSchema, getTopicHandler(s.manager))
-	register("read_nodes_since_cursor", "Read node summaries by cursor position, oldest-first by default. For cold starts on large topics, use read_nodes_since_date instead.", readNodesSinceCursorSchema, readNodesSinceCursorHandler(s.manager))
-	register("read_nodes_since_date", "Read node summaries added on or after a date. Recommended for cold-start reads on large topics.", readNodesSinceDateSchema, readNodesSinceDateHandler(s.manager))
+	register("read_nodes_since_cursor", "Read node summaries by cursor position, oldest-first by default. To page forward with the default ascending sort, pass the last returned seq as cursor. For cold starts on large topics, use read_nodes_since_date instead.", readNodesSinceCursorSchema, readNodesSinceCursorHandler(s.manager))
+	register("read_nodes_since_date", "Read node summaries added on or after a date. Recommended for cold-start reads on large topics. To continue past the first page with the default ascending sort, call read_nodes_since_cursor with cursor set to the last returned seq and the same types; calling this tool again with a later date can repeat or skip nodes.", readNodesSinceDateSchema, readNodesSinceDateHandler(s.manager))
 	register("read_hub_nodes", "Surface the most-connected nodes for query-independent cold-start exploration; select relevant anchors, then use neighbors for graph-local context and read_node for full details", readHubNodesSchema, readHubNodesHandler(s.manager))
 	register("read_node", "Get a node's full data along with all its edges (incoming and outgoing)", readNodeSchema, readNodeHandler(s.manager))
 	register("search_by_tags", "Find newest nodes by exact flat tags; use match=all for AND or match=any for OR, then expand relevant results with neighbors", searchByTagsSchema, searchByTagsHandler(s.manager))
