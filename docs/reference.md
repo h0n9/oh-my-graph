@@ -153,7 +153,7 @@ Measured on Apple M4 (`go test ./internal/graph/... ./internal/mcp/... -bench=. 
 | `BenchmarkWriteBatch`               | `write` — single-node batch                                                                                   | 4.66 µs | 2.01 KB   | 11        |
 | `BenchmarkWriteBatchLarge`          | `write` — 50-node batch                                                                                       | 63.8 µs | 87.2 KB   | 413       |
 | `BenchmarkWriteParallel`            | `write` — single-node batches from concurrent callers                                                         | 4.77 µs | 1.73 KB   | 11        |
-| `BenchmarkSnapshot`                 | full graph snapshot (backs `/api/graph`), 10,000 nodes + 5,000 edges                                          | 421 µs  | 1.09 MB   | 10,010    |
+| `BenchmarkSnapshot`                 | full graph snapshot (backs `/api/graph`), 10,000 nodes + 5,000 edges                                          | 395 µs  | 1.42 MB   | 4         |
 | `BenchmarkTopicLoad`                | cold start: opening a topic backed by an existing 20,000-node WAL file                                        | 21.0 ms | 23.0 MB   | 100,577   |
 
 ### Protocol layer (`internal/mcp`) — full JSON-RPC round trip

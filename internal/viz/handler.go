@@ -288,7 +288,7 @@ func (h *Handler) serveGraphData(w http.ResponseWriter, r *http.Request) {
 			Summary:     n.Summary,
 			Description: n.Description,
 			Confidence:  n.Confidence,
-			Tags:        append([]string(nil), n.Tags...),
+			Tags:        n.Tags, // Snapshot returns a private copy; it is only read and encoded here
 		})
 	}
 	for _, e := range edges {
