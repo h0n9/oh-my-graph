@@ -1530,10 +1530,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	// registration time rather than staying "unknown" forever. connectedAt is
 	// non-zero here (a zero value would be treated as a first grant and reset
 	// the original connection time).
-	connectedAt := old.ConnectedAt
-	if connectedAt.IsZero() {
-		connectedAt = c.CreatedAt
-	}
+	connectedAt := connectedAtOf(old, c)
 	// Mint the successor before retiring the old token: if the client was
 	// revoked since it was authenticated, nothing has changed yet.
 	// Defensive: removeClientLocked deletes a client's refresh tokens under the
