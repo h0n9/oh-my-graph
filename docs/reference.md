@@ -104,9 +104,11 @@ Each line is a WAL record:
 
 `list_topics` includes both active and archived names. `get_topic` returns only `{"archived":true}` for an archived topic. Graph reads and writes require an active topic. Reads of missing topics return an error. A write can create a new topic, including under a name freed by renaming.
 
-Both cursor and date reads default to a limit of 100 nodes and accept limits from 1 to 1000.
+Both cursor and date reads default to a limit of 100 nodes and accept limits from 1 to 250. A limit outside that range is rejected with an error rather than clamped.
 
-`cursor` defaults to `0`; pass `-1` to return the newest nodes first (respecting `limit`, regardless of `sort`). `date` accepts an RFC3339 timestamp or a plain `YYYY-MM-DD`. `sort` defaults to `"ascending"`; pass `"descending"` for newest-first with an ordinary cursor. `types` defaults to `["finding"]` when omitted; pass `types:["*"]` for every node type, or a specific list to narrow further.
+`cursor` defaults to `0`; pass `-1` to return the newest nodes first (respecting `limit`, regardless of `sort`). `date` accepts an RFC3339 timestamp or a plain `YYYY-MM-DD`. `sort` defaults to `"ascending"`; pass `"descending"` for newest-first with an ordinary cursor. `types` defaults to `["finding","decision","question","blocker"]` when omitted; pass `types:["*"]` for every node type, or a specific list to narrow further or to include `concept`, `artifact`, `entity`, `event` or `message`.
+
+To read past the first page, keep the default ascending `sort` and call `read_nodes_since_cursor` with `cursor` set to the `seq` of the last node returned, passing the same `types`. This holds after a `read_nodes_since_date` call too: continue with the cursor, not with a later date, because a date can repeat or skip nodes.
 
 `neighbors` does a BFS traversal from `node_id` out to `depth` hops (1–3, default 1), following `direction` (default `both`) and filtering by `edge_types` (default `["*"]`). Returns summary-level neighbors capped at `limit` (default 50, max 200); `truncated` is `true` if the reachable set exceeded `limit`.
 

@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -175,16 +176,26 @@ func TestReadNodesSinceCursorHandler_LimitBounds(t *testing.T) {
 	})
 
 	t.Run("limit above max is rejected", func(t *testing.T) {
-		_, rpcErr := call(t, `{"topic": "t1", "limit": 1001}`)
+		_, rpcErr := call(t, `{"topic": "t1", "limit": 251}`)
 		if rpcErr == nil {
-			t.Fatal("expected error for limit=1001, got nil")
+			t.Fatal("expected error for limit=251, got nil")
+		}
+		if !strings.Contains(rpcErr.Message, "250") {
+			t.Fatalf("expected error message to mention 250, got %q", rpcErr.Message)
+		}
+	})
+
+	t.Run("former max 1000 is now rejected", func(t *testing.T) {
+		_, rpcErr := call(t, `{"topic": "t1", "limit": 1000}`)
+		if rpcErr == nil {
+			t.Fatal("expected error for limit=1000, got nil")
 		}
 	})
 
 	t.Run("limit at max is accepted", func(t *testing.T) {
-		_, rpcErr := call(t, `{"topic": "t1", "limit": 1000}`)
+		_, rpcErr := call(t, `{"topic": "t1", "limit": 250}`)
 		if rpcErr != nil {
-			t.Fatalf("expected no error for limit=1000, got %v", rpcErr)
+			t.Fatalf("expected no error for limit=250, got %v", rpcErr)
 		}
 	})
 
@@ -244,25 +255,29 @@ func TestReadNodesSinceCursorHandler_TypesFilter(t *testing.T) {
 			{"node_id": "f2", "type": "finding", "summary": "finding two"},
 			{"node_id": "f3", "type": "finding", "summary": "finding three"},
 			{"node_id": "d1", "type": "decision", "summary": "decision one"},
-			{"node_id": "d2", "type": "decision", "summary": "decision two"}
+			{"node_id": "d2", "type": "decision", "summary": "decision two"},
+			{"node_id": "q1", "type": "question", "summary": "question one"},
+			{"node_id": "b1", "type": "blocker", "summary": "blocker one"},
+			{"node_id": "e1", "type": "event", "summary": "event one"},
+			{"node_id": "a1", "type": "artifact", "summary": "artifact one"}
 		]
 	}`
 	if _, rpcErr := writeH(json.RawMessage(writeParams)); rpcErr != nil {
 		t.Fatalf("failed to seed nodes: %v", rpcErr)
 	}
 
-	t.Run("omitted types defaults to finding only", func(t *testing.T) {
+	t.Run("omitted types defaults to finding, decision, question and blocker", func(t *testing.T) {
 		result, rpcErr := call(t, `{"topic": "t2"}`)
 		if rpcErr != nil {
 			t.Fatalf("unexpected error: %v", rpcErr)
 		}
 		summaries := summariesOf(t, result)
-		if len(summaries) != 3 {
-			t.Fatalf("expected 3 finding nodes, got %d", len(summaries))
+		if len(summaries) != 7 {
+			t.Fatalf("expected 7 default-type nodes, got %d: %+v", len(summaries), summaries)
 		}
 		for _, s := range summaries {
-			if s.Type != graph.NodeTypeFinding {
-				t.Fatalf("expected type finding, got %s", s.Type)
+			if !slices.Contains(defaultNodesSinceTypes, s.Type) {
+				t.Fatalf("type %s should not be in the default read", s.Type)
 			}
 		}
 	})
@@ -287,8 +302,8 @@ func TestReadNodesSinceCursorHandler_TypesFilter(t *testing.T) {
 			t.Fatalf("unexpected error: %v", rpcErr)
 		}
 		summaries := summariesOf(t, result)
-		if len(summaries) != 5 {
-			t.Fatalf("expected all 5 nodes, got %d", len(summaries))
+		if len(summaries) != 9 {
+			t.Fatalf("expected all 9 nodes, got %d", len(summaries))
 		}
 	})
 }
@@ -653,7 +668,7 @@ func BenchmarkWriteHandler(b *testing.B) {
 }
 
 // BenchmarkReadNodesSinceCursorHandler measures the full JSON-RPC path for
-// the default (types=["finding"]) read_nodes_since_cursor call against a
+// the default (types=finding, decision, question, blocker) read_nodes_since_cursor call against a
 // modest, pre-seeded topic.
 func BenchmarkReadNodesSinceCursorHandler(b *testing.B) {
 	mgr := graph.NewManager(b.TempDir())
@@ -791,4 +806,127 @@ func TestArchivedTopicContract(t *testing.T) {
 	call("list_topics", "{}", `["archived","renamed"]`)
 	call("write", `{"topic":"active"}`, `{"cursor":0}`)
 	call("list_topics", "{}", `["active","archived","renamed"]`)
+}
+
+func TestParseNodesSinceTypes_Default(t *testing.T) {
+	got, rpcErr := parseNodesSinceTypes(nil)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if !slices.Equal(got, defaultNodesSinceTypes) {
+		t.Fatalf("got %v, want %v", got, defaultNodesSinceTypes)
+	}
+	got[0] = graph.NodeTypeEvent
+	again, _ := parseNodesSinceTypes(nil)
+	if !slices.Equal(again, defaultNodesSinceTypes) || defaultNodesSinceTypes[0] != graph.NodeTypeFinding {
+		t.Fatalf("mutating a returned slice leaked into the default: %v", again)
+	}
+}
+
+func TestReadNodesSinceDateHandler_DefaultTypes(t *testing.T) {
+	mgr := graph.NewManager(t.TempDir())
+	defer mgr.Close()
+	if _, rpcErr := writeHandler(mgr)(json.RawMessage(`{"topic":"t","nodes":[
+		{"node_id":"f","type":"finding","summary":"f"},
+		{"node_id":"d","type":"decision","summary":"d"},
+		{"node_id":"q","type":"question","summary":"q"},
+		{"node_id":"b","type":"blocker","summary":"b"},
+		{"node_id":"e","type":"event","summary":"e"},
+		{"node_id":"a","type":"artifact","summary":"a"}]}`)); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	result, rpcErr := readNodesSinceDateHandler(mgr)(json.RawMessage(`{"topic":"t","date":"2000-01-01"}`))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	var summaries []graph.NodeSummary
+	if err := json.Unmarshal([]byte(result.(*CallToolResult).Content[0].Text), &summaries); err != nil {
+		t.Fatal(err)
+	}
+	if len(summaries) != 4 {
+		t.Fatalf("expected 4 default-type nodes, got %d: %+v", len(summaries), summaries)
+	}
+	for _, s := range summaries {
+		if !slices.Contains(defaultNodesSinceTypes, s.Type) {
+			t.Fatalf("type %s should not be in the default read", s.Type)
+		}
+	}
+}
+
+func TestReadNodesSinceSchemas_MatchDefaults(t *testing.T) {
+	for name, schema := range map[string]string{
+		"cursor": readNodesSinceCursorSchema,
+		"date":   readNodesSinceDateSchema,
+	} {
+		var parsed struct {
+			Properties struct {
+				Limit struct {
+					Default int `json:"default"`
+					Maximum int `json:"maximum"`
+				} `json:"limit"`
+				Types struct {
+					Default []string `json:"default"`
+				} `json:"types"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal([]byte(schema), &parsed); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if parsed.Properties.Limit.Maximum != maxNodesSinceLimit {
+			t.Errorf("%s: limit.maximum = %d, want %d", name, parsed.Properties.Limit.Maximum, maxNodesSinceLimit)
+		}
+		if parsed.Properties.Limit.Default != 100 {
+			t.Errorf("%s: limit.default = %d, want 100", name, parsed.Properties.Limit.Default)
+		}
+		var want []string
+		for _, nt := range defaultNodesSinceTypes {
+			want = append(want, string(nt))
+		}
+		if !slices.Equal(parsed.Properties.Types.Default, want) {
+			t.Errorf("%s: types.default = %v, want %v", name, parsed.Properties.Types.Default, want)
+		}
+	}
+}
+
+func TestReadNodesSinceDate_ContinueWithCursor(t *testing.T) {
+	mgr := graph.NewManager(t.TempDir())
+	defer mgr.Close()
+	var nodes []string
+	for i := 0; i < 7; i++ {
+		nodes = append(nodes, fmt.Sprintf(`{"node_id":"n%d","type":"finding","summary":"n%d"}`, i, i))
+	}
+	if _, rpcErr := writeHandler(mgr)(json.RawMessage(`{"topic":"t","nodes":[` + strings.Join(nodes, ",") + `]}`)); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	read := func(h handlerFunc, params string) []graph.NodeSummary {
+		t.Helper()
+		result, rpcErr := h(json.RawMessage(params))
+		if rpcErr != nil {
+			t.Fatal(rpcErr)
+		}
+		var out []graph.NodeSummary
+		if err := json.Unmarshal([]byte(result.(*CallToolResult).Content[0].Text), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	got := read(readNodesSinceDateHandler(mgr), `{"topic":"t","date":"2000-01-01","limit":3}`)
+	for len(got) < 7 {
+		last := got[len(got)-1].Seq
+		page := read(readNodesSinceCursorHandler(mgr), fmt.Sprintf(`{"topic":"t","cursor":%d,"limit":3}`, last))
+		if len(page) == 0 {
+			break
+		}
+		got = append(got, page...)
+	}
+	if len(got) != 7 {
+		t.Fatalf("expected 7 nodes in total, got %d: %+v", len(got), got)
+	}
+	seen := map[string]bool{}
+	for _, s := range got {
+		if seen[s.NodeID] {
+			t.Fatalf("duplicate node %s", s.NodeID)
+		}
+		seen[s.NodeID] = true
+	}
 }
