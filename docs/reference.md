@@ -160,10 +160,12 @@ Measured on Apple M1 Pro (`go test ./internal/graph/... ./internal/mcp/... -benc
 | Benchmark                        | Scenario                                                                          | Time/op | Memory/op | Allocs/op |
 | --------------------------------- | ------------------------------------------------------------------------------------ | ------- | --------- | --------- |
 | `BenchmarkWriteHandler`          | `write` tool call — JSON args in, `Write`, JSON result out                        | 7.91 µs | 2.4 KB    | 31        |
-| `BenchmarkReadNodesSinceCursorHandler` | `read_nodes_since_cursor` tool call, default types, over 1,000 seeded nodes        | 13.7 µs | 29.1 KB   | 19        |
+| `BenchmarkReadNodesSinceCursorHandler` | `read_nodes_since_cursor` tool call, default types, over 1,000 seeded nodes        | not re-measured | not re-measured | not re-measured |
 | `BenchmarkReadHubNodesHandler`     | `read_hub_nodes` tool call, top 10 from a 1,000-node, 999-edge chain            | 268 µs  | 437 KB    | 46        |
 | `BenchmarkNeighborsHandler`      | `neighbors` tool call — depth 2, limit 50, mid-chain anchor in a 1,000-node chain | 4.30 µs | 8.5 KB    | 22        |
 | `BenchmarkSearchByTagsHandler`    | `search_by_tags` tool call — exact common-tag lookup over 1,000 seeded nodes      | 15.1 µs | 21.4 KB   | 69        |
+
+The default `types` of `read_nodes_since_cursor` and `read_nodes_since_date` now take the multi-type merge path in `internal/graph` instead of the single-type path, so the `BenchmarkReadNodesSinceCursorHandler` row is not comparable with earlier numbers. Re-run the benchmarks on your own hardware to compare.
 
 Reproduce locally:
 

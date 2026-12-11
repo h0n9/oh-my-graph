@@ -896,9 +896,16 @@ func TestReadNodesSinceSchemas_MatchDefaults(t *testing.T) {
 func TestReadNodesSinceDate_ContinueWithCursor(t *testing.T) {
 	mgr := graph.NewManager(t.TempDir())
 	defer mgr.Close()
-	var nodes []string
-	for i := 0; i < 7; i++ {
-		nodes = append(nodes, fmt.Sprintf(`{"node_id":"n%d","type":"finding","summary":"n%d"}`, i, i))
+	// Mix default and non-default types so continuation is exercised on the
+	// multi-type merge path and event/artifact nodes must stay out.
+	seedTypes := []string{"finding", "event", "decision", "artifact", "question", "finding", "blocker", "event", "decision", "finding"}
+	var nodes, want []string
+	for i, typ := range seedTypes {
+		id := fmt.Sprintf("n%d", i)
+		nodes = append(nodes, fmt.Sprintf(`{"node_id":%q,"type":%q,"summary":%q}`, id, typ, id))
+		if slices.Contains(defaultNodesSinceTypes, graph.NodeType(typ)) {
+			want = append(want, id)
+		}
 	}
 	if _, rpcErr := writeHandler(mgr)(json.RawMessage(`{"topic":"t","nodes":[` + strings.Join(nodes, ",") + `]}`)); rpcErr != nil {
 		t.Fatal(rpcErr)
@@ -916,7 +923,7 @@ func TestReadNodesSinceDate_ContinueWithCursor(t *testing.T) {
 		return out
 	}
 	got := read(readNodesSinceDateHandler(mgr), `{"topic":"t","date":"2000-01-01","limit":3}`)
-	for len(got) < 7 {
+	for len(got) < len(want) {
 		last := got[len(got)-1].Seq
 		page := read(readNodesSinceCursorHandler(mgr), fmt.Sprintf(`{"topic":"t","cursor":%d,"limit":3}`, last))
 		if len(page) == 0 {
@@ -924,15 +931,12 @@ func TestReadNodesSinceDate_ContinueWithCursor(t *testing.T) {
 		}
 		got = append(got, page...)
 	}
-	if len(got) != 7 {
-		t.Fatalf("expected 7 nodes in total, got %d: %+v", len(got), got)
-	}
-	seen := map[string]bool{}
+	var gotIDs []string
 	for _, s := range got {
-		if seen[s.NodeID] {
-			t.Fatalf("duplicate node %s", s.NodeID)
-		}
-		seen[s.NodeID] = true
+		gotIDs = append(gotIDs, s.NodeID)
+	}
+	if !slices.Equal(gotIDs, want) {
+		t.Fatalf("continued read returned %v, want every default-type node once, in order: %v", gotIDs, want)
 	}
 }
 
