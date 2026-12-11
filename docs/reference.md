@@ -141,11 +141,11 @@ Measured on Apple M4 (`go test ./internal/graph/... ./internal/mcp/... -bench=. 
 | `BenchmarkNodesSinceRareTypeFilter` | `read_nodes_since_cursor` filtered to a single type, with 1 matching node buried behind 50,000 nodes of another type | 31.5 ns | 65 B      | 1         |
 | `BenchmarkNodesSinceWildcard`       | `read_nodes_since_cursor` with no type filter, over 50,000 nodes                                                     | 214 ns  | 582 B     | 1         |
 | `BenchmarkNodesSinceMultiType`      | `read_nodes_since_cursor` merging 3 types, 10,000 nodes each                                                         | 4.37 µs | 16.4 KB   | 9         |
-| `BenchmarkGetNode`                  | `read_node` on a node with 2 edges, in a 10,000-node graph                                                    | 87 ns   | 144 B     | 3         |
+| `BenchmarkGetNode`                  | `read_node` on a node with 2 edges, in a 10,000-node graph                                                    | 87.0 ns | 144 B     | 3         |
 | `BenchmarkNeighborsChain`           | `neighbors` — depth 2, both directions, mid-chain anchor in a 10,000-node chain                               | 865 ns  | 6.76 KB   | 11        |
 | `BenchmarkNeighborsHub`             | `neighbors` — depth 1 from a hub node with 10,000 outgoing edges, limit 50                                    | 5.65 µs | 24.8 KB   | 23        |
-| `BenchmarkHubNodesSparse`           | `read_hub_nodes` — top 10 from a 10,000-node, 9,999-edge chain                                               | 1.5 ms  | 3.67 MB   | 191       |
-| `BenchmarkSearchByTagsSelective`    | `search_by_tags` AND query over 10,000 nodes using a 10-node rare-tag posting list                            | 1.09 µs | 3 KB      | 15        |
+| `BenchmarkHubNodesSparse`           | `read_hub_nodes` — top 10 from a 10,000-node, 9,999-edge chain                                               | 1.50 ms | 3.67 MB   | 191       |
+| `BenchmarkSearchByTagsSelective`    | `search_by_tags` AND query over 10,000 nodes using a 10-node rare-tag posting list                            | 1.09 µs | 3.00 KB   | 15        |
 | `BenchmarkSearchByTagsCommon`       | `search_by_tags` lookup of a common tag over 10,000 nodes, limited to 50 results                              | 4.33 µs | 12.7 KB   | 57        |
 | `BenchmarkSearchByTagsUnion`        | `search_by_tags` OR query over three 2,500-node posting lists, limited to 50 results                          | 8.28 µs | 15.9 KB   | 64        |
 | `BenchmarkTagIndexBuild`            | rebuild node/type/tag indexes for 10,000 nodes with two tag assignments each                                  | 2.42 ms | 9.43 MB   | 938       |
@@ -153,7 +153,7 @@ Measured on Apple M4 (`go test ./internal/graph/... ./internal/mcp/... -bench=. 
 | `BenchmarkWriteBatchLarge`          | `write` — 50-node batch                                                                                       | 63.8 µs | 87.2 KB   | 413       |
 | `BenchmarkWriteParallel`            | `write` — single-node batches from concurrent callers                                                         | 4.77 µs | 1.73 KB   | 11        |
 | `BenchmarkSnapshot`                 | full graph snapshot (backs `/api/graph`), 10,000 nodes + 5,000 edges                                          | 421 µs  | 1.09 MB   | 10,010    |
-| `BenchmarkTopicLoad`                | cold start: opening a topic backed by an existing 20,000-node WAL file                                        | 21 ms   | 23 MB     | 100,577   |
+| `BenchmarkTopicLoad`                | cold start: opening a topic backed by an existing 20,000-node WAL file                                        | 21.0 ms | 23.0 MB   | 100,577   |
 
 ### Protocol layer (`internal/mcp`) — full JSON-RPC round trip
 
