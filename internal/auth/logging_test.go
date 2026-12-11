@@ -558,3 +558,163 @@ func TestNoSuccessLineWhenClientVanishedBeforeIssue(t *testing.T) {
 		t.Fatalf("success logged for a removed client: %q", buf.String())
 	}
 }
+
+// bearerGet sends one /mcp request through RequireBearer.
+func bearerGet(srv *Server, access, ua string) int {
+	h := srv.RequireBearer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+access)
+	req.Header.Set("User-Agent", ua)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code
+}
+
+func TestBearerFirstUseIsLoggedOncePerToken(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	id, redirectURI := registerClient(t, ts.URL)
+	access, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, id, redirectURI, "pw")
+	buf := captureLog(t)
+
+	if bearerGet(srv, access, "claude-code/1.0") != http.StatusOK {
+		t.Fatal("valid token rejected")
+	}
+	l := onlyLine(t, buf, "bearer: first_use")
+	wantField(t, l, "client_id", id)
+	wantField(t, l, "at", digest(access))
+	wantField(t, l, "family", familyOf(srv, refresh))
+	wantField(t, l, "refresh", digest(refresh))
+	wantField(t, l, "ua", "claude-code/1.0")
+	if l["at_age_ms"] == "-" || l["at_age_ms"] == "" {
+		t.Errorf("at_age_ms missing: %v", l)
+	}
+	if strings.Contains(buf.String(), "used_after_rotation") {
+		t.Fatalf("no rotation happened yet: %q", buf.String())
+	}
+
+	buf.Reset()
+	bearerGet(srv, access, "claude-code/1.0")
+	if strings.Contains(buf.String(), "bearer:") {
+		t.Fatalf("a repeat use must not log again: %q", buf.String())
+	}
+}
+
+func TestBearerUsedAfterRotationIsLoggedOnce(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	id, redirectURI := registerClient(t, ts.URL)
+	oldAccess, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, id, redirectURI, "pw")
+	_, body := refreshRequest(t, srv, id, refresh)
+	newAccess := tokenField(t, body, "access_token")
+	buf := captureLog(t)
+
+	// The access token that came with the replaced refresh token.
+	bearerGet(srv, oldAccess, "stale-holder")
+	l := onlyLine(t, buf, "bearer: used_after_rotation")
+	wantField(t, l, "family", familyOf(srv, refresh))
+	wantField(t, l, "refresh", digest(refresh))
+	wantField(t, l, "ua", "stale-holder")
+	if l["since_rotated_ms"] == "-" || l["since_rotated_ms"] == "" {
+		t.Errorf("since_rotated_ms missing: %v", l)
+	}
+	onlyLine(t, buf, "bearer: first_use")
+
+	buf.Reset()
+	bearerGet(srv, oldAccess, "stale-holder")
+	if strings.Contains(buf.String(), "bearer:") {
+		t.Fatalf("logged twice: %q", buf.String())
+	}
+
+	// The access token issued with the current refresh token is not stale.
+	buf.Reset()
+	bearerGet(srv, newAccess, "current-holder")
+	onlyLine(t, buf, "bearer: first_use")
+	if strings.Contains(buf.String(), "used_after_rotation") {
+		t.Fatalf("current token flagged: %q", buf.String())
+	}
+}
+
+// Once the replaced refresh token is forgotten, its access token still counts
+// as used after rotation, just without a rotation time.
+func TestBearerUsedAfterRotationWhenRefreshTokenForgotten(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	id, redirectURI := registerClient(t, ts.URL)
+	oldAccess, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, id, redirectURI, "pw")
+	refreshRequest(t, srv, id, refresh)
+	srv.mu.Lock()
+	delete(srv.refreshTokens, hashToken(refresh))
+	srv.mu.Unlock()
+	buf := captureLog(t)
+	bearerGet(srv, oldAccess, "ua")
+	l := onlyLine(t, buf, "bearer: used_after_rotation")
+	wantField(t, l, "since_rotated_ms", "-")
+}
+
+func TestBearerRejectionLogsChainOfKnownToken(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	id, redirectURI := registerClient(t, ts.URL)
+	access, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, id, redirectURI, "pw")
+	srv.mu.Lock()
+	srv.tokens[access].ExpiresAt = time.Now().Add(-2 * time.Second)
+	srv.mu.Unlock()
+	buf := captureLog(t)
+
+	if bearerGet(srv, access, "late") != http.StatusUnauthorized {
+		t.Fatal("expired token accepted")
+	}
+	l := onlyLine(t, buf, "bearer: rejected")
+	wantField(t, l, "known", "true")
+	wantField(t, l, "expired", "true")
+	wantField(t, l, "at", digest(access))
+	wantField(t, l, "family", familyOf(srv, refresh))
+	wantField(t, l, "ua", "late")
+	if l["expired_ago_ms"] == "-" || l["expired_ago_ms"] == "" {
+		t.Errorf("expired_ago_ms missing: %v", l)
+	}
+
+	// An unknown token has no chain to report, but the caller is still named.
+	buf.Reset()
+	bearerGet(srv, "never-issued", "who")
+	l = onlyLine(t, buf, "bearer: rejected")
+	wantField(t, l, "known", "false")
+	wantField(t, l, "ua", "who")
+	if _, has := l["family"]; has {
+		t.Errorf("unknown token must not log a family: %v", l)
+	}
+	if strings.Contains(buf.String(), "never-issued") {
+		t.Fatal("rejected token value was logged")
+	}
+}
+
+// Across every event that touches tokens, no raw token value is ever logged.
+func TestNoRawTokenInAnyLogLine(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	buf := captureLog(t)
+	id, redirectURI := registerClient(t, ts.URL)
+	access, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, id, redirectURI, "pw")
+	secrets := []string{access, refresh}
+
+	bearerGet(srv, access, "ua")
+	_, body := refreshRequest(t, srv, id, refresh)
+	secrets = append(secrets, tokenField(t, body, "access_token"), tokenField(t, body, "refresh_token"))
+	_, again := refreshRequest(t, srv, id, refresh) // retry
+	secrets = append(secrets, tokenField(t, again, "access_token"))
+	bearerGet(srv, access, "ua") // after rotation
+	bearerGet(srv, tokenField(t, body, "access_token"), "ua")
+	srv.mu.Lock()
+	srv.tokens[access].ExpiresAt = time.Now().Add(-time.Second)
+	srv.mu.Unlock()
+	bearerGet(srv, access, "ua") // rejected
+	bearerGet(srv, "not-a-token-1234567890", "ua")
+	refreshRequest(t, srv, id, "not-a-token-0987654321")
+
+	out := buf.String()
+	secrets = append(secrets, "not-a-token-1234567890", "not-a-token-0987654321")
+	for _, secret := range secrets {
+		if strings.Contains(out, secret) {
+			t.Fatalf("raw token %q... appeared in the log", secret[:6])
+		}
+	}
+	if !strings.Contains(out, "bearer: first_use") || !strings.Contains(out, "used_after_rotation") {
+		t.Fatalf("flow did not exercise the bearer lines: %q", out)
+	}
+}

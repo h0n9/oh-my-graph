@@ -625,7 +625,7 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 		const prefix = "Bearer "
 		authz := r.Header.Get("Authorization")
 		if !strings.HasPrefix(authz, prefix) {
-			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: missing/malformed Authorization header (%s)", r.Method, r.URL.Path, describeAuthz(authz))
+			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: missing/malformed Authorization header (%s) %s", r.Method, r.URL.Path, describeAuthz(authz), reqMeta(r))
 			s.unauthorized(w)
 			return
 		}
@@ -635,25 +635,94 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 		s.mu.Lock()
 		at, ok := s.tokens[tok]
 		expired := ok && now.After(at.ExpiresAt)
+		// What to log once s.mu is released. Everything is read here, under the
+		// lock, so the log lines never touch shared state.
+		var use bearerUse
 		if ok && !expired {
 			// Same critical section as the lookup, and only for a token that is
 			// both found and unexpired, so a lookup racing a revoke can't
 			// recreate a lastSeen entry for a client that was just removed.
 			s.lastSeen[at.ClientID] = now
+			use = s.noteBearerUseLocked(at, now)
+		}
+		known := bearerKnown{ok: ok}
+		if ok {
+			known = bearerKnown{ok: true, clientID: at.ClientID, family: at.Family, expiredAgo: msSince(at.ExpiresAt, now)}
 		}
 		s.mu.Unlock()
 		if !ok || expired {
 			who := ""
 			if ok {
-				who = fmt.Sprintf(" client_id=%q", at.ClientID)
+				who = fmt.Sprintf(" client_id=%q at=%s family=%s expired_ago_ms=%s", known.clientID, digest(tok), dash(known.family), known.expiredAgo)
 			}
-			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: token known=%v expired=%v%s", r.Method, r.URL.Path, ok, expired, who)
+			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: token known=%v expired=%v%s %s", r.Method, r.URL.Path, ok, expired, who, reqMeta(r))
 			s.unauthorized(w)
 			return
 		}
+		use.print(tok, r)
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// bearerKnown is what the rejection line says about a token the server knows.
+type bearerKnown struct {
+	ok                           bool
+	clientID, family, expiredAgo string
+}
+
+// bearerUse is what a valid /mcp request adds to the log: which of the two
+// once-per-token lines it triggers and their fields. The zero value logs
+// nothing.
+type bearerUse struct {
+	first, afterRotation bool
+	clientID, family     string
+	refresh              string // digest of the refresh token issued with the access token
+	atAge, sinceRotated  string
+}
+
+// noteBearerUseLocked decides which use lines a valid request owes and marks
+// them done, so each prints once per access token. The caller must hold s.mu.
+// A token counts as used after rotation when the refresh token it was issued
+// with has been replaced or is gone: the holder of that access token is then
+// working from an older state than the newest refresh token.
+func (s *Server) noteBearerUseLocked(at *accessToken, now time.Time) bearerUse {
+	var u bearerUse
+	if at.firstUseLogged && at.afterRotationLogged {
+		return u
+	}
+	rt, found := s.refreshTokens[at.RefreshHash]
+	rotated := at.RefreshHash != "" && (!found || rt.superseded())
+	if !at.firstUseLogged {
+		at.firstUseLogged = true
+		u.first = true
+	}
+	if rotated && !at.afterRotationLogged {
+		at.afterRotationLogged = true
+		u.afterRotation = true
+	}
+	if !u.first && !u.afterRotation {
+		return u
+	}
+	u.clientID, u.family = at.ClientID, at.Family
+	u.refresh = digestOfHash(at.RefreshHash)
+	u.atAge = msSince(at.IssuedAt, now)
+	u.sinceRotated = "-"
+	if rotated && found {
+		u.sinceRotated = msSince(rt.SupersededAt, now)
+	}
+	return u
+}
+
+func (u bearerUse) print(tok string, r *http.Request) {
+	if u.first {
+		log.Printf("oh-my-graph/auth: bearer: first_use client_id=%q at=%s family=%s refresh=%s at_age_ms=%s %s",
+			u.clientID, digest(tok), dash(u.family), u.refresh, u.atAge, reqMeta(r))
+	}
+	if u.afterRotation {
+		log.Printf("oh-my-graph/auth: bearer: used_after_rotation client_id=%q at=%s family=%s refresh=%s since_rotated_ms=%s %s",
+			u.clientID, digest(tok), dash(u.family), u.refresh, u.sinceRotated, reqMeta(r))
+	}
 }
 
 // describeAuthz says what kind of Authorization header was received without
