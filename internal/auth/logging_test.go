@@ -1081,6 +1081,78 @@ func TestRegisterLogsLongRedirectURIsWellFormed(t *testing.T) {
 	}
 }
 
+func loginPost(srv *Server, passphrase, next string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/login",
+		strings.NewReader(url.Values{"passphrase": {passphrase}, "next": {next}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	srv.handleLogin(rec, req)
+	return rec
+}
+
+const loginTestPassphrase = "s3cret-Passphrase-XYZ"
+
+func newLoginLogServer(t *testing.T) *Server {
+	t.Helper()
+	return newTestServer(t, Config{Issuer: "http://test.local", OwnerPassphrase: loginTestPassphrase})
+}
+
+// A long next is logged clipped, but the redirect still carries all of it.
+func TestLoginLogClipsNextButRedirectKeepsIt(t *testing.T) {
+	srv := newLoginLogServer(t)
+	long := "/" + strings.Repeat("n", 600)
+	if sanitizeNext(long) != long {
+		t.Fatal("test value must pass sanitizeNext unchanged, or the log checks below prove nothing")
+	}
+	buf := captureLog(t)
+	rec := loginPost(srv, loginTestPassphrase, long)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status %d, want 303", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != long {
+		t.Errorf("Location was changed: %.60q...", got)
+	}
+	out := buf.String()
+	if want := `login POST: session issued, redirecting to "/` + strings.Repeat("n", logFieldMax-1) + `"`; !strings.Contains(out, want) {
+		t.Errorf("log lacks the clipped next: %q", out)
+	}
+	if strings.Contains(out, strings.Repeat("n", logFieldMax)) {
+		t.Errorf("next reached the log longer than %d bytes", logFieldMax)
+	}
+	if strings.Contains(out, loginTestPassphrase) {
+		t.Errorf("passphrase reached the log: %q", out)
+	}
+}
+
+// A wrong passphrase never reaches the line that logs next.
+func TestLoginLogWrongPassphraseLogsNoNext(t *testing.T) {
+	srv := newLoginLogServer(t)
+	buf := captureLog(t)
+	rec := loginPost(srv, "wrong-"+loginTestPassphrase, "/"+strings.Repeat("n", 600))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want the form again (200)", rec.Code)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "login POST: incorrect passphrase") {
+		t.Errorf("incorrect-passphrase line missing: %q", out)
+	}
+	if strings.Contains(out, strings.Repeat("n", 50)) || strings.Contains(out, loginTestPassphrase) {
+		t.Errorf("next or passphrase reached the log: %q", out)
+	}
+}
+
+// Normal-sized values log exactly what they always did.
+func TestLoginLogLineUnchangedForNormalNext(t *testing.T) {
+	srv := newLoginLogServer(t)
+	buf := captureLog(t)
+	if rec := loginPost(srv, loginTestPassphrase, "/connections?x=1"); rec.Code != http.StatusSeeOther {
+		t.Fatalf("status %d, want 303", rec.Code)
+	}
+	if want := `oh-my-graph/auth: login POST: session issued, redirecting to "/connections?x=1"` + "\n"; !strings.Contains(buf.String(), want) {
+		t.Errorf("log line changed: want %q in %q", want, buf.String())
+	}
+}
+
 // authorizeRequest sends one /authorize request. GET values go in the query,
 // POST values in the form body (the handler ignores the query for POST).
 func authorizeRequest(srv *Server, method string, v url.Values) *httptest.ResponseRecorder {

@@ -1417,7 +1417,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			Secure:   strings.HasPrefix(s.issuer, "https://"),
 			SameSite: http.SameSiteLaxMode,
 		})
-		log.Printf("oh-my-graph/auth: login POST: session issued, redirecting to %q", next)
+		log.Printf("oh-my-graph/auth: login POST: session issued, redirecting to %q", clip(next))
 		http.Redirect(w, r, next, http.StatusSeeOther)
 
 	default:
