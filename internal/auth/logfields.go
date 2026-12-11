@@ -12,8 +12,9 @@ import (
 // reads or changes server state, and nothing logs a raw token: tokens appear
 // only as the first 8 hex characters of their SHA-256 digest (see digest).
 
-// logFieldMax caps each caller-controlled value (address, header, form
-// value) in a log line, so a hostile request cannot bloat the log.
+// logFieldMax caps each caller-controlled value (address, header, query,
+// form or JSON value) in a log line, so a hostile request cannot bloat the
+// log.
 const logFieldMax = 200
 
 // digest is how a raw token appears in a log: the first 8 hex characters of
