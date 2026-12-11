@@ -110,7 +110,7 @@ The first four fields are the original ones (`token` is a short digest of the pr
 
 - `family` names the chain of refresh tokens a client has been through, so you can tell connections apart. It is `-` when the token is unknown. A client that authorizes again starts a new chain. Tokens issued before the server recorded when a client was first authorized all fall back to the client's registration time, so older chains of one `client_id` share one `family`; tell those apart by following `successor` to `token`.
 - `successor` is the digest of the new refresh token the response carried (or would carry, for a retry). The next request's `token` equals it, so matching the two follows a chain one hop at a time. Count the hops from the `token authorization_code: success` line, whose `refresh=` is the start of the chain.
-- `token_age_ms` is how long ago the presented token was issued. `since_rotated_ms` is how long ago it was replaced, or `-` if it never was.
+- `token_age_ms` is how long ago the presented token was issued. `since_rotated_ms` is how long ago it was replaced, or `-` if it never was. `token_age_ms` is also `-` for a token loaded from a file written before the server recorded issue times.
 - `successor_state` is `new` for a first use, `current` when the successor exists and has not been used yet, `redeemed` when it has been used, `expired` when it exists but has expired, `missing` when the server no longer has it, and `-` when it does not apply.
 - `at` is the digest of the access token returned. `status` is the HTTP status of the reply.
 - `remote`, `xff` and `ua` are the caller's TCP address, `X-Forwarded-For` header and `User-Agent`, each cut at 200 bytes. Behind a proxy `remote` is the proxy, so use `xff` to tell callers apart. `client_mismatch` lines also carry `token_client`, the client the token really belongs to.
@@ -121,7 +121,7 @@ The log also shows how access tokens are used on `/mcp`, once per token:
 
 - `bearer: first_use` is the first request with an access token, with its `family`, the `refresh` token issued with it (a digest) and `at_age_ms`, how old the access token was.
 - `bearer: used_after_rotation` is the first request with an access token after the refresh token issued with it was replaced or forgotten (`since_rotated_ms` says how long ago, or `-` if the server no longer has that token). It does not by itself mean a second party holds an old copy: a single client can also trigger it, for example when a request that was already in flight uses the old access token while the client refreshes, or when it lost the response to its last refresh and keeps using the old access token until it expires. Neither this line nor `first_use` tells those cases apart from a second holder. Compare the `ua` and `xff` of the lines for one `family`, and look at whether the replaced token is presented again after its successor was used.
-- `bearer: rejected` now also carries `at`, `family` and `expired_ago_ms` when the token is known but expired.
+- `bearer: rejected` also carries `at`, `family` and `expired_ago_ms` when the token is known but expired.
 
 What each `outcome` means:
 
