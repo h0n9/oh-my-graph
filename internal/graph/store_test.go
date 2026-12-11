@@ -899,18 +899,17 @@ func BenchmarkNodesSinceDateColdStart(b *testing.B) {
 
 func BenchmarkSnapshot(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "graph.jsonl")
-	g, err := newTopicGraph(path)
+	seed, err := newTopicGraph(path)
 	if err != nil {
 		b.Fatalf("newTopicGraph: %v", err)
 	}
-	defer g.Close()
 
 	const n = 10000
 	nodes := make([]*Node, 0, n)
 	for i := 0; i < n; i++ {
 		nodes = append(nodes, &Node{NodeID: fmt.Sprintf("n%d", i), Type: NodeTypeFinding, Summary: "x"})
 	}
-	if _, err := g.Write(nodes, nil); err != nil {
+	if _, err := seed.Write(nodes, nil); err != nil {
 		b.Fatalf("Write nodes: %v", err)
 	}
 	edges := make([]*Edge, 0, n/2)
@@ -922,9 +921,19 @@ func BenchmarkSnapshot(b *testing.B) {
 			ToNodeID:   fmt.Sprintf("n%d", i+1),
 		})
 	}
-	if _, err := g.Write(nil, edges); err != nil {
+	if _, err := seed.Write(nil, edges); err != nil {
 		b.Fatalf("Write edges: %v", err)
 	}
+
+	// Reopen from the WAL so the file watcher has no pending events from the
+	// seed writes; its background reload work would otherwise be counted in
+	// allocs/op and spread across the iterations.
+	seed.Close()
+	g, err := newTopicGraph(path)
+	if err != nil {
+		b.Fatalf("reopen: %v", err)
+	}
+	defer g.Close()
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -1002,4 +1011,278 @@ func BenchmarkWriteParallel(b *testing.B) {
 			g.Write([]*Node{{NodeID: fmt.Sprintf("n%d", id), Type: NodeTypeFinding, Summary: "x"}}, nil)
 		}
 	})
+}
+
+// snapshotFixture writes n nodes with a mix of tag counts (0 to 3) and
+// confidence values (every third node has one), plus a chain of edges, and
+// returns the graph with the expected stored values keyed by id.
+func snapshotFixture(t testing.TB, n int) (*TopicGraph, map[string]Node, map[string]Edge) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "graph.jsonl")
+	g, err := newTopicGraph(path)
+	if err != nil {
+		t.Fatalf("newTopicGraph: %v", err)
+	}
+
+	wantNodes := make(map[string]Node, n)
+	nodes := make([]*Node, 0, n)
+	for i := 0; i < n; i++ {
+		node := &Node{NodeID: fmt.Sprintf("n%d", i), Type: NodeTypeFinding, Summary: fmt.Sprintf("summary %d", i), Description: fmt.Sprintf("desc %d", i)}
+		for k := 0; k < i%4; k++ {
+			node.Tags = append(node.Tags, fmt.Sprintf("tag-%d-%d", i, k))
+		}
+		if i%3 == 0 {
+			c := float64(i%10) / 10
+			node.Confidence = &c
+		}
+		nodes = append(nodes, node)
+		want := *node
+		want.Tags = append([]string(nil), node.Tags...)
+		if node.Confidence != nil {
+			c := *node.Confidence
+			want.Confidence = &c
+		}
+		wantNodes[node.NodeID] = want
+	}
+	if _, err := g.Write(nodes, nil); err != nil {
+		t.Fatalf("Write nodes: %v", err)
+	}
+
+	wantEdges := make(map[string]Edge)
+	var edges []*Edge
+	for i := 0; i+1 < n; i++ {
+		e := &Edge{EdgeID: fmt.Sprintf("e%d", i), Type: EdgeTypeReferences, FromNodeID: fmt.Sprintf("n%d", i), ToNodeID: fmt.Sprintf("n%d", i+1)}
+		edges = append(edges, e)
+		wantEdges[e.EdgeID] = *e
+	}
+	if len(edges) > 0 {
+		if _, err := g.Write(nil, edges); err != nil {
+			t.Fatalf("Write edges: %v", err)
+		}
+	}
+
+	// Reopen from the WAL so the returned graph has no file-watcher events
+	// still pending from the seed writes. Those are handled on a background
+	// goroutine and would otherwise add allocations to any measurement.
+	g.Close()
+	g, err = newTopicGraph(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { g.Close() })
+	return g, wantNodes, wantEdges
+}
+
+func assertSnapshotMatches(t *testing.T, nodes []*Node, edges []*Edge, wantNodes map[string]Node, wantEdges map[string]Edge) {
+	t.Helper()
+	if len(nodes) != len(wantNodes) {
+		t.Fatalf("got %d nodes, want %d", len(nodes), len(wantNodes))
+	}
+	if len(edges) != len(wantEdges) {
+		t.Fatalf("got %d edges, want %d", len(edges), len(wantEdges))
+	}
+	for _, n := range nodes {
+		want, ok := wantNodes[n.NodeID]
+		if !ok {
+			t.Fatalf("unexpected node %q", n.NodeID)
+		}
+		if n.Type != want.Type || n.Summary != want.Summary || n.Description != want.Description {
+			t.Fatalf("node %s differs: got %+v want %+v", n.NodeID, *n, want)
+		}
+		if len(n.Tags) != len(want.Tags) {
+			t.Fatalf("node %s tags: got %v want %v", n.NodeID, n.Tags, want.Tags)
+		}
+		for i := range want.Tags {
+			if n.Tags[i] != want.Tags[i] {
+				t.Fatalf("node %s tags: got %v want %v", n.NodeID, n.Tags, want.Tags)
+			}
+		}
+		if (n.Confidence == nil) != (want.Confidence == nil) || (want.Confidence != nil && *n.Confidence != *want.Confidence) {
+			t.Fatalf("node %s confidence differs: got %v want %v", n.NodeID, n.Confidence, want.Confidence)
+		}
+	}
+	for _, e := range edges {
+		if want, ok := wantEdges[e.EdgeID]; !ok || *e != want {
+			t.Fatalf("edge %s differs: got %+v want %+v", e.EdgeID, *e, want)
+		}
+	}
+}
+
+func TestSnapshotReturnsStoredContents(t *testing.T) {
+	g, wantNodes, wantEdges := snapshotFixture(t, 40)
+	nodes, edges := g.Snapshot()
+	assertSnapshotMatches(t, nodes, edges, wantNodes, wantEdges)
+}
+
+func TestSnapshotUntaggedNodesKeepNilTagsAndConfidence(t *testing.T) {
+	g, _, _ := snapshotFixture(t, 40)
+	nodes, _ := g.Snapshot()
+	for _, n := range nodes {
+		var i int
+		fmt.Sscanf(n.NodeID, "n%d", &i)
+		if i%4 == 0 && n.Tags != nil {
+			t.Fatalf("node %s has no tags but Tags = %#v, want nil", n.NodeID, n.Tags)
+		}
+		if i%3 != 0 && n.Confidence != nil {
+			t.Fatalf("node %s has no confidence but got %v", n.NodeID, *n.Confidence)
+		}
+	}
+}
+
+func TestSnapshotEmptyGraph(t *testing.T) {
+	g, err := newTopicGraph(filepath.Join(t.TempDir(), "graph.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	nodes, edges := g.Snapshot()
+	if len(nodes) != 0 || len(edges) != 0 {
+		t.Fatalf("empty graph returned %d nodes, %d edges", len(nodes), len(edges))
+	}
+}
+
+// Mutating everything a caller can reach in a snapshot must leave the stored
+// graph untouched: fields, tag elements, confidence values and edges.
+func TestSnapshotMutationDoesNotChangeStore(t *testing.T) {
+	g, wantNodes, wantEdges := snapshotFixture(t, 40)
+	nodes, edges := g.Snapshot()
+	for _, n := range nodes {
+		n.Summary = "mutated"
+		n.Description = "mutated"
+		n.Type = NodeTypeEvent
+		for i := range n.Tags {
+			n.Tags[i] = "mutated"
+		}
+		if n.Confidence != nil {
+			*n.Confidence = 2
+		}
+	}
+	for _, e := range edges {
+		e.Type = EdgeTypeCauses
+		e.FromNodeID = "mutated"
+		e.ToNodeID = "mutated"
+	}
+	again, againEdges := g.Snapshot()
+	assertSnapshotMatches(t, again, againEdges, wantNodes, wantEdges)
+	for id, want := range wantNodes {
+		got, ok := g.GetNode(id)
+		if !ok || got.Node.Summary != want.Summary || got.Node.Type != want.Type {
+			t.Fatalf("stored node %s changed: %+v", id, got)
+		}
+	}
+}
+
+// Tags share one backing slice, so each node's capacity must be capped:
+// appending to one node's Tags has to reallocate instead of overwriting the
+// tags of the node that follows it in the shared array.
+func TestSnapshotTagAppendDoesNotOverwriteNeighbours(t *testing.T) {
+	g, wantNodes, wantEdges := snapshotFixture(t, 60)
+	nodes, _ := g.Snapshot()
+	for _, n := range nodes {
+		if len(n.Tags) > 0 && cap(n.Tags) != len(n.Tags) {
+			t.Fatalf("node %s: cap(Tags)=%d, want %d", n.NodeID, cap(n.Tags), len(n.Tags))
+		}
+	}
+	for _, n := range nodes {
+		n.Tags = append(n.Tags, "appended-1", "appended-2")
+	}
+	// Every node now has its own two extra tags; the originals must be intact
+	// and in place, which fails if any append wrote into a neighbour.
+	for _, n := range nodes {
+		want := wantNodes[n.NodeID]
+		if len(n.Tags) != len(want.Tags)+2 {
+			t.Fatalf("node %s: got %v", n.NodeID, n.Tags)
+		}
+		for i, tag := range want.Tags {
+			if n.Tags[i] != tag {
+				t.Fatalf("node %s: tag %d overwritten, got %v want prefix %v", n.NodeID, i, n.Tags, want.Tags)
+			}
+		}
+	}
+	again, againEdges := g.Snapshot()
+	assertSnapshotMatches(t, again, againEdges, wantNodes, wantEdges)
+}
+
+// The race detector proves there is no memory shared with the store: one
+// goroutine scribbles over a snapshot while others read the store.
+func TestSnapshotSharesNoMemoryWithStore(t *testing.T) {
+	g, _, _ := snapshotFixture(t, 200)
+	nodes, edges := g.Snapshot()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for round := 0; round < 20; round++ {
+			for _, n := range nodes {
+				n.Summary = "x"
+				for i := range n.Tags {
+					n.Tags[i] = "x"
+				}
+				if n.Confidence != nil {
+					*n.Confidence = 2
+				}
+			}
+			for _, e := range edges {
+				e.Type = EdgeTypeCauses
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for round := 0; round < 20; round++ {
+			g.Snapshot()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for round := 0; round < 20; round++ {
+			for i := 0; i < 200; i += 7 {
+				g.GetNode(fmt.Sprintf("n%d", i))
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestSnapshotConcurrentWithWrites(t *testing.T) {
+	g, _, _ := snapshotFixture(t, 100)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			node := &Node{NodeID: fmt.Sprintf("extra%d", i), Type: NodeTypeFinding, Summary: "x", Tags: []string{"extra"}}
+			if _, err := g.Write([]*Node{node}, nil); err != nil {
+				t.Errorf("Write: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		prev := 0
+		for i := 0; i < 50; i++ {
+			nodes, _ := g.Snapshot()
+			if len(nodes) < 100 || len(nodes) > 150 || len(nodes) < prev {
+				t.Errorf("snapshot has %d nodes after one with %d, want a non-decreasing count between 100 and 150", len(nodes), prev)
+				return
+			}
+			prev = len(nodes)
+		}
+	}()
+	wg.Wait()
+}
+
+// Allocations must stay a small constant however many nodes the graph has;
+// before this was bounded, Snapshot allocated once per node.
+func TestSnapshotAllocationsDoNotGrowWithNodeCount(t *testing.T) {
+	const maxAllocs = 8
+	for _, n := range []int{100, 3000} {
+		g, _, _ := snapshotFixture(t, n)
+		got := testing.AllocsPerRun(5, func() { g.Snapshot() })
+		if got > maxAllocs {
+			t.Fatalf("Snapshot of %d nodes (with tags, confidence and edges) used %.0f allocs, want <= %d", n, got, maxAllocs)
+		}
+	}
 }

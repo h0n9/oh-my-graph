@@ -665,20 +665,64 @@ func (g *TopicGraph) Stats() (headSeq int64, nodeCount, edgeCount int) {
 	return g.headSeq, len(g.nodes), len(g.edges)
 }
 
+// Snapshot returns an independent copy of every node and edge. Mutating the
+// returned values, including a node's Tags elements, its Confidence value or an
+// edge's fields, never changes the stored graph, and appending to one node's
+// Tags never overwrites another node's.
+//
+// The copy costs a small constant number of allocations however large the
+// graph is: all nodes share one backing array, all tags share one string
+// slice, all confidence values share one float slice, and all edges share one
+// backing array. Each node's Tags slice has its capacity capped to its own
+// length so an append reallocates instead of writing into a neighbour. The
+// trade-off is that a single returned pointer keeps the whole backing arrays
+// alive, which is fine for the short-lived snapshots callers take.
+//
+// A node with no tags comes back with nil Tags, and a node with no confidence
+// comes back with nil Confidence, as in the stored graph.
 func (g *TopicGraph) Snapshot() ([]*Node, []*Edge) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
-	nodes := make([]*Node, 0, len(g.nodes))
+	var tagCount, confCount int
 	for _, n := range g.nodes {
-		nodeCopy := *n
-		nodeCopy.Tags = append([]string(nil), n.Tags...)
-		nodes = append(nodes, &nodeCopy)
+		tagCount += len(n.Tags)
+		if n.Confidence != nil {
+			confCount++
+		}
 	}
 
-	edges := make([]*Edge, 0, len(g.edges))
+	backing := make([]Node, len(g.nodes))
+	nodes := make([]*Node, len(g.nodes))
+	tags := make([]string, 0, tagCount)
+	confs := make([]float64, 0, confCount)
+
+	i := 0
+	for _, n := range g.nodes {
+		backing[i] = *n
+		if len(n.Tags) > 0 {
+			start := len(tags)
+			tags = append(tags, n.Tags...)
+			end := len(tags)
+			backing[i].Tags = tags[start:end:end]
+		} else {
+			backing[i].Tags = nil
+		}
+		if n.Confidence != nil {
+			confs = append(confs, *n.Confidence)
+			backing[i].Confidence = &confs[len(confs)-1]
+		}
+		nodes[i] = &backing[i]
+		i++
+	}
+
+	edgeBacking := make([]Edge, len(g.edges))
+	edges := make([]*Edge, len(g.edges))
+	j := 0
 	for _, e := range g.edges {
-		edges = append(edges, e)
+		edgeBacking[j] = *e
+		edges[j] = &edgeBacking[j]
+		j++
 	}
 
 	return nodes, edges
