@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -668,8 +669,8 @@ func BenchmarkWriteHandler(b *testing.B) {
 }
 
 // BenchmarkReadNodesSinceCursorHandler measures the full JSON-RPC path for
-// the default (types=finding, decision, question, blocker) read_nodes_since_cursor call against a
-// modest, pre-seeded topic.
+// the default (types=finding, decision, question, blocker)
+// read_nodes_since_cursor call against a modest, pre-seeded topic.
 func BenchmarkReadNodesSinceCursorHandler(b *testing.B) {
 	mgr := graph.NewManager(b.TempDir())
 	defer mgr.Close()
@@ -861,8 +862,9 @@ func TestReadNodesSinceSchemas_MatchDefaults(t *testing.T) {
 		var parsed struct {
 			Properties struct {
 				Limit struct {
-					Default int `json:"default"`
-					Maximum int `json:"maximum"`
+					Default     int    `json:"default"`
+					Maximum     int    `json:"maximum"`
+					Description string `json:"description"`
 				} `json:"limit"`
 				Types struct {
 					Default []string `json:"default"`
@@ -874,6 +876,9 @@ func TestReadNodesSinceSchemas_MatchDefaults(t *testing.T) {
 		}
 		if parsed.Properties.Limit.Maximum != maxNodesSinceLimit {
 			t.Errorf("%s: limit.maximum = %d, want %d", name, parsed.Properties.Limit.Maximum, maxNodesSinceLimit)
+		}
+		if !strings.Contains(parsed.Properties.Limit.Description, strconv.Itoa(maxNodesSinceLimit)) {
+			t.Errorf("%s: limit description %q does not mention %d", name, parsed.Properties.Limit.Description, maxNodesSinceLimit)
 		}
 		if parsed.Properties.Limit.Default != 100 {
 			t.Errorf("%s: limit.default = %d, want 100", name, parsed.Properties.Limit.Default)
@@ -928,5 +933,20 @@ func TestReadNodesSinceDate_ContinueWithCursor(t *testing.T) {
 			t.Fatalf("duplicate node %s", s.NodeID)
 		}
 		seen[s.NodeID] = true
+	}
+}
+
+func TestListTagsHandler_LimitErrorMentionsOwnMax(t *testing.T) {
+	mgr := graph.NewManager(t.TempDir())
+	defer mgr.Close()
+	if _, rpcErr := writeHandler(mgr)(json.RawMessage(`{"topic":"t1"}`)); rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	_, rpcErr := listTagsHandler(mgr)(json.RawMessage(`{"topic":"t1","limit":1001}`))
+	if rpcErr == nil {
+		t.Fatal("expected error for limit=1001, got nil")
+	}
+	if !strings.Contains(rpcErr.Message, "1000") {
+		t.Fatalf("expected message to mention 1000, got %q", rpcErr.Message)
 	}
 }

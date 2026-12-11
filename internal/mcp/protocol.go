@@ -81,7 +81,7 @@ const readNodesSinceCursorSchema = `{
   "properties": {
     "topic":  { "type": "string", "description": "Topic name" },
     "cursor": { "type": "integer", "description": "Sequence number to read after. 0 = beginning. -1 = return newest nodes first.", "default": 0 },
-    "limit":  { "type": "integer", "description": "Maximum number of nodes to return (default: 100; must be between 1 and 250). To read more, call read_nodes_since_cursor with cursor set to the last returned seq.", "default": 100, "minimum": 1, "maximum": 250 },
+    "limit":  { "type": "integer", "description": "Maximum number of nodes to return (default: 100; must be between 1 and 250). To read more with the default ascending sort, call read_nodes_since_cursor with cursor set to the last returned seq.", "default": 100, "minimum": 1, "maximum": 250 },
     "types":  {
       "type": "array",
       "items": { "type": "string", "enum": ["*","finding","concept","blocker","question","decision","artifact","entity","event","message"] },
@@ -98,7 +98,7 @@ const readNodesSinceDateSchema = `{
   "properties": {
     "topic": { "type": "string", "description": "Topic name" },
     "date":  { "type": "string", "description": "Return nodes added on or after this date. RFC3339 timestamp or YYYY-MM-DD." },
-    "limit": { "type": "integer", "description": "Maximum number of nodes to return (default: 100; must be between 1 and 250). To read more, call read_nodes_since_cursor with cursor set to the last returned seq.", "default": 100, "minimum": 1, "maximum": 250 },
+    "limit": { "type": "integer", "description": "Maximum number of nodes to return (default: 100; must be between 1 and 250). To read more with the default ascending sort, call read_nodes_since_cursor with cursor set to the last returned seq.", "default": 100, "minimum": 1, "maximum": 250 },
     "types": {
       "type": "array",
       "items": { "type": "string", "enum": ["*","finding","concept","blocker","question","decision","artifact","entity","event","message"] },

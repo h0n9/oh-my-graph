@@ -160,7 +160,7 @@ Measured on Apple M1 Pro (`go test ./internal/graph/... ./internal/mcp/... -benc
 | Benchmark                        | Scenario                                                                          | Time/op | Memory/op | Allocs/op |
 | --------------------------------- | ------------------------------------------------------------------------------------ | ------- | --------- | --------- |
 | `BenchmarkWriteHandler`          | `write` tool call — JSON args in, `Write`, JSON result out                        | 7.91 µs | 2.4 KB    | 31        |
-| `BenchmarkReadNodesSinceCursorHandler` | `read_nodes_since_cursor` tool call, default filter, over 1,000 seeded nodes       | 17.7 µs | 18.3 KB   | 11        |
+| `BenchmarkReadNodesSinceCursorHandler` | `read_nodes_since_cursor` tool call, default types, over 1,000 seeded nodes        | 13.7 µs | 29.1 KB   | 19        |
 | `BenchmarkReadHubNodesHandler`     | `read_hub_nodes` tool call, top 10 from a 1,000-node, 999-edge chain            | 268 µs  | 437 KB    | 46        |
 | `BenchmarkNeighborsHandler`      | `neighbors` tool call — depth 2, limit 50, mid-chain anchor in a 1,000-node chain | 4.30 µs | 8.5 KB    | 22        |
 | `BenchmarkSearchByTagsHandler`    | `search_by_tags` tool call — exact common-tag lookup over 1,000 seeded nodes      | 15.1 µs | 21.4 KB   | 69        |

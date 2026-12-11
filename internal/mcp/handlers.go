@@ -89,8 +89,8 @@ func parseNodesSinceLimit(p *int) (int, *RPCError) {
 
 // parseNodesSinceTypes validates the shared types param used by both
 // read_nodes_since_cursor and read_nodes_since_date, defaulting to
-// []NodeType{finding} when omitted, or no filtering (nil) when types
-// contains "*".
+// a copy of defaultNodesSinceTypes when omitted, or no filtering (nil) when
+// types contains "*".
 func parseNodesSinceTypes(p *[]string) ([]graph.NodeType, *RPCError) {
 	if p == nil {
 		return slices.Clone(defaultNodesSinceTypes), nil
@@ -390,7 +390,7 @@ func listTagsHandler(mgr *graph.Manager) handlerFunc {
 		limit := 100
 		if p.Limit != nil {
 			if *p.Limit < 1 || *p.Limit > maxListTagsLimit {
-				return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("invalid params: limit must be between 1 and %d", maxNodesSinceLimit)}
+				return nil, &RPCError{Code: -32602, Message: fmt.Sprintf("invalid params: limit must be between 1 and %d", maxListTagsLimit)}
 			}
 			limit = *p.Limit
 		}

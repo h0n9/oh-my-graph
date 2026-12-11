@@ -92,7 +92,7 @@ type TopicGraph struct {
 	adjIn   map[string][]*Edge
 	nodeLog []nodeLogEntry
 	// typeLog partitions nodeLog by NodeType so type-filtered reads (the common
-	// case for read_nodes_since, which defaults to type=finding) don't need to
+	// case for read_nodes_since, which defaults to finding, decision, question and blocker) don't need to
 	// linear-scan past every other type to find matches.
 	typeLog map[NodeType][]nodeLogEntry
 	tagLog  map[string][]nodeLogEntry
