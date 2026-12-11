@@ -625,7 +625,7 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 		const prefix = "Bearer "
 		authz := r.Header.Get("Authorization")
 		if !strings.HasPrefix(authz, prefix) {
-			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: missing/malformed Authorization header (%s) %s", r.Method, r.URL.Path, describeAuthz(authz), reqMeta(r))
+			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: missing/malformed Authorization header (%s) %s", r.Method, clip(r.URL.Path), describeAuthz(authz), reqMeta(r))
 			s.unauthorized(w)
 			return
 		}
@@ -645,9 +645,9 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 			s.lastSeen[at.ClientID] = now
 			use = s.noteBearerUseLocked(at, now)
 		}
-		known := bearerKnown{ok: ok}
+		var known bearerKnown
 		if ok {
-			known = bearerKnown{ok: true, clientID: at.ClientID, family: at.Family, expiredAgo: msSince(at.ExpiresAt, now)}
+			known = bearerKnown{clientID: at.ClientID, family: at.Family, expiredAgo: msSince(at.ExpiresAt, now)}
 		}
 		s.mu.Unlock()
 		if !ok || expired {
@@ -655,7 +655,7 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 			if ok {
 				who = fmt.Sprintf(" client_id=%q at=%s family=%s expired_ago_ms=%s", known.clientID, digest(tok), dash(known.family), known.expiredAgo)
 			}
-			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: token known=%v expired=%v%s %s", r.Method, r.URL.Path, ok, expired, who, reqMeta(r))
+			log.Printf("oh-my-graph/auth: bearer: rejected %s %q: token known=%v expired=%v%s %s", r.Method, clip(r.URL.Path), ok, expired, who, reqMeta(r))
 			s.unauthorized(w)
 			return
 		}
@@ -667,7 +667,6 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 
 // bearerKnown is what the rejection line says about a token the server knows.
 type bearerKnown struct {
-	ok                           bool
 	clientID, family, expiredAgo string
 }
 
@@ -818,8 +817,20 @@ type registerRequest struct {
 
 	// RFC 7591 software_id and software_version. Decoded for the log only:
 	// they are neither stored nor echoed in the response.
-	SoftwareID      string `json:"software_id"`
-	SoftwareVersion string `json:"software_version"`
+	// They are raw JSON so a client that sends something other than a string
+	// there still registers, as before this was decoded at all.
+	SoftwareID      json.RawMessage `json:"software_id"`
+	SoftwareVersion json.RawMessage `json:"software_version"`
+}
+
+// logJSONValue renders a decoded-but-unchecked JSON value for a log line: a
+// string as itself, anything else as its JSON text, clipped.
+func logJSONValue(raw json.RawMessage) string {
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return clip(str)
+	}
+	return clip(string(raw))
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -830,21 +841,22 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 	var req registerRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		log.Printf("oh-my-graph/auth: register: malformed JSON body: %v", err)
+		log.Printf("oh-my-graph/auth: register: malformed JSON body: %q %s", clip(err.Error()), reqMeta(r))
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "malformed JSON body")
 		return
 	}
-	log.Printf("oh-my-graph/auth: register: client_name=%q redirect_uris=%q token_endpoint_auth_method=%q software_id=%q software_version=%q %s",
-		req.ClientName, req.RedirectURIs, req.TokenEndpointAuthMethod, clip(req.SoftwareID), clip(req.SoftwareVersion), reqMeta(r))
+	log.Printf("oh-my-graph/auth: register: client_name=%q redirect_uris=%s token_endpoint_auth_method=%q software_id=%q software_version=%q %s",
+		clip(req.ClientName), clip(fmt.Sprintf("%q", req.RedirectURIs)), clip(req.TokenEndpointAuthMethod),
+		logJSONValue(req.SoftwareID), logJSONValue(req.SoftwareVersion), reqMeta(r))
 	if len(req.RedirectURIs) == 0 {
-		log.Printf("oh-my-graph/auth: register: rejected: no redirect_uris")
+		log.Printf("oh-my-graph/auth: register: rejected: no redirect_uris %s", reqMeta(r))
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris is required")
 		return
 	}
 	for _, u := range req.RedirectURIs {
 		parsed, err := url.ParseRequestURI(u)
 		if err != nil || parsed.Scheme == "" {
-			log.Printf("oh-my-graph/auth: register: rejected: invalid redirect_uris entry %q: %v", u, err)
+			log.Printf("oh-my-graph/auth: register: rejected: invalid redirect_uris entry %q: %q %s", clip(u), clip(fmt.Sprint(err)), reqMeta(r))
 			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "invalid redirect_uris entry: "+u)
 			return
 		}
@@ -897,8 +909,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		log.Printf("oh-my-graph/auth: register: %v", err) // best-effort
 	}
 
-	log.Printf("oh-my-graph/auth: register: issued client_id=%s auth_method=%s software_id=%q software_version=%q %s",
-		clientID, authMethod, clip(req.SoftwareID), clip(req.SoftwareVersion), reqMeta(r))
+	log.Printf("oh-my-graph/auth: register: issued client_id=%s auth_method=%q software_id=%q software_version=%q %s",
+		clientID, clip(authMethod), logJSONValue(req.SoftwareID), logJSONValue(req.SoftwareVersion), reqMeta(r))
 	writeJSON(w, http.StatusCreated, resp)
 }
 
@@ -1449,7 +1461,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	grantType := r.PostForm.Get("grant_type")
-	log.Printf("oh-my-graph/auth: token: grant_type=%q client_id=%q", grantType, r.PostForm.Get("client_id"))
+	log.Printf("oh-my-graph/auth: token: grant_type=%q client_id=%q", clip(grantType), clip(r.PostForm.Get("client_id")))
 	switch grantType {
 	case "authorization_code":
 		s.handleAuthorizationCodeGrant(w, r)
@@ -1590,16 +1602,8 @@ func (ev refreshLog) print(r *http.Request) {
 		extra = fmt.Sprintf(" token_client=%q", ev.tokenClient)
 	}
 	log.Printf("oh-my-graph/auth: refresh: client_id=%q outcome=%s token=%s duration=%s family=%s successor=%s token_age_ms=%s since_rotated_ms=%s successor_state=%s at=%s status=%d%s %s",
-		ev.clientID, ev.outcome, tok, time.Since(ev.start).Round(time.Millisecond),
+		clip(ev.clientID), ev.outcome, tok, time.Since(ev.start).Round(time.Millisecond),
 		dash(ev.family), dash(ev.successor), dash(ev.tokenAge), dash(ev.sinceRotated), dash(ev.successorState), dash(ev.at), ev.status, extra, reqMeta(r))
-}
-
-// logWriteFailed records that the response to an otherwise successful refresh
-// could not be written. It only catches errors visible when the body is
-// written (a connection already gone), not a client that received the tokens
-// and then failed to save them.
-func logWriteFailed(clientID, outcome string, err error) {
-	log.Printf("oh-my-graph/auth: refresh: write_failed client_id=%q outcome=%s err=%q", clientID, outcome, clip(err.Error()))
 }
 
 func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
@@ -1681,7 +1685,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	// Defensive: removeClientLocked deletes a client's refresh tokens under the
 	// same lock as its registration, so a token that matched above implies the
 	// client still exists and this should be unreachable.
-	if err := s.mintTokenPairLocked(pair, c.ID, old.Scope, connectedAt); err != nil {
+	if _, err := s.mintTokenPairLocked(pair, c.ID, old.Scope, connectedAt); err != nil {
 		s.mu.Unlock()
 		ev.outcome, ev.status = "client_gone", http.StatusUnauthorized
 		ev.print(r)
@@ -1701,9 +1705,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	ev.outcome, ev.status = "ok", http.StatusOK
 	ev.successor, ev.successorState, ev.at = digest(pair.refresh), "new", digest(pair.access)
 	ev.print(r)
-	if err := writeTokenResponse(w, pair, scope); err != nil {
-		logWriteFailed(c.ID, ev.outcome, err)
-	}
+	writeTokenResponse(w, pair, scope)
 }
 
 // replayShouldSave reports whether a replay at now, for a token last used at
@@ -1744,6 +1746,8 @@ func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refr
 			ev.successorState = "missing"
 		case next.superseded():
 			ev.successorState = "redeemed"
+		case now.After(next.ExpiresAt):
+			ev.successorState = "expired"
 		default:
 			ev.successorState = "current"
 		}
@@ -1787,9 +1791,7 @@ func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refr
 	}
 	ev.outcome, ev.status, ev.at = "replayed", http.StatusOK, digest(pair.access)
 	ev.print(r)
-	if err := writeTokenResponse(w, pair, scope); err != nil {
-		logWriteFailed(c.ID, ev.outcome, err)
-	}
+	writeTokenResponse(w, pair, scope)
 }
 
 // tokenPair is a freshly generated access/refresh pair that has not been
@@ -1824,15 +1826,15 @@ func newTokenPair() (tokenPair, error) {
 // storing nothing, if the client is no longer registered: callers authenticate
 // the client in an earlier critical section, so a revoke landing in between
 // must not still mint (and persist) a fresh token pair.
-func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, connectedAt time.Time) error {
+func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, connectedAt time.Time) (family string, err error) {
 	if _, ok := s.clients[clientID]; !ok {
-		return errors.New("client is not registered")
+		return "", errors.New("client is not registered")
 	}
 	now := time.Now()
 	if connectedAt.IsZero() {
 		connectedAt = now
 	}
-	family := familyID(clientID, connectedAt)
+	family = familyID(clientID, connectedAt)
 	s.mintAccessTokenLocked(pair.access, clientID, scope, family, hashToken(pair.refresh))
 	// Store the token hashed, not raw -- see hashToken's doc comment. Only
 	// the response body ever carries the raw value; from here on the
@@ -1846,7 +1848,7 @@ func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, con
 		LastUsedAt:  now, // the grant that minted this token is itself a use
 		Nonce:       pair.nonce,
 	}
-	return nil
+	return family, nil
 }
 
 // mintAccessTokenLocked stores a new access token. family and refreshHash
@@ -1877,28 +1879,24 @@ func (s *Server) issueTokenPair(w http.ResponseWriter, clientID, scope string) (
 	}
 
 	s.mu.Lock()
-	if err := s.mintTokenPairLocked(pair, clientID, scope, time.Time{}); err != nil {
+	family, err = s.mintTokenPairLocked(pair, clientID, scope, time.Time{})
+	if err != nil {
 		s.mu.Unlock()
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client is not registered")
 		return "", tokenPair{}, false
 	}
-	family = familyID(clientID, s.refreshTokens[hashToken(pair.refresh)].ConnectedAt)
 	persistErr := s.persistRefreshTokensLocked()
 	s.mu.Unlock()
 	if persistErr != nil {
 		log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort: never fail /token over disk errors
 	}
 
-	if err := writeTokenResponse(w, pair, scope); err != nil {
-		log.Printf("oh-my-graph: encode auth response: %v", err)
-	}
+	writeTokenResponse(w, pair, scope)
 	return family, pair, true
 }
 
-// writeTokenResponse sends the token response and returns the write error, if
-// any, so the refresh paths can log it with their context.
-func writeTokenResponse(w http.ResponseWriter, pair tokenPair, scope string) error {
-	return writeJSONErr(w, http.StatusOK, map[string]any{
+func writeTokenResponse(w http.ResponseWriter, pair tokenPair, scope string) {
+	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token":  pair.access,
 		"token_type":    "Bearer",
 		"expires_in":    int(accessTokenTTL.Seconds()),
@@ -1923,16 +1921,11 @@ func randomToken(nBytes int) (string, error) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	if err := writeJSONErr(w, status, v); err != nil {
-		log.Printf("oh-my-graph: encode auth response: %v", err)
-	}
-}
-
-// writeJSONErr is writeJSON for callers that log the failure themselves.
-func writeJSONErr(w http.ResponseWriter, status int, v any) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	return json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("oh-my-graph: encode auth response: %v", err)
+	}
 }
 
 func writeOAuthError(w http.ResponseWriter, status int, code, desc string) {

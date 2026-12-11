@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Helpers for the key=value fields that the auth log lines share. Nothing here
@@ -33,12 +33,18 @@ func digestOfHash(hash string) string {
 	return hash[:8]
 }
 
-// clip cuts s to logFieldMax bytes without leaving half a UTF-8 sequence.
+// clip cuts s to at most logFieldMax bytes, backing up to a rune boundary so a
+// multi-byte character is not split. Invalid bytes already in s are kept: %q
+// shows them as escapes.
 func clip(s string) string {
-	if len(s) > logFieldMax {
-		s = strings.ToValidUTF8(s[:logFieldMax], "")
+	if len(s) <= logFieldMax {
+		return s
 	}
-	return s
+	n := logFieldMax
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // reqMeta returns the request details every event line ends with. All three

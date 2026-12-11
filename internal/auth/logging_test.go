@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 // captureLog redirects the standard logger for the test. Tests here are not
@@ -495,24 +497,31 @@ func TestRefreshLogOneLineWithHostileHeaders(t *testing.T) {
 	}
 }
 
-// failingWriter fails every body write, like a connection that already closed.
-type failingWriter struct{ header http.Header }
-
-func (f *failingWriter) Header() http.Header       { return f.header }
-func (f *failingWriter) WriteHeader(int)           {}
-func (f *failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
-
-func TestRefreshWriteFailureIsLogged(t *testing.T) {
+func TestRefreshSuccessorStateExpired(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, refresh := connectedClient(t, srv, ts)
+	refreshRequest(t, srv, owner, refresh)
+	srv.mu.Lock()
+	for _, rt := range srv.refreshTokens {
+		if !rt.superseded() {
+			rt.ExpiresAt = time.Now().Add(-time.Minute)
+		}
+	}
+	srv.mu.Unlock()
 	buf := captureLog(t)
-	form := url.Values{"grant_type": {"refresh_token"}, "client_id": {owner}, "refresh_token": {refresh}}
-	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	srv.handleToken(&failingWriter{header: http.Header{}}, req)
-	l := onlyLine(t, buf, "refresh: write_failed")
-	wantField(t, l, "outcome", "ok")
-	wantField(t, l, "err", "broken pipe")
+	refreshRequest(t, srv, owner, refresh)
+	l := onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "outcome", "replay_no_successor")
+	wantField(t, l, "successor_state", "expired")
+}
+
+func TestRefreshLogClipsClientID(t *testing.T) {
+	srv, _ := newTestHTTPServer(t, "pw")
+	buf := captureLog(t)
+	refreshRequest(t, srv, strings.Repeat("c", 500), "x")
+	if strings.Contains(buf.String(), strings.Repeat("c", 250)) {
+		t.Fatal("client_id not clipped")
+	}
 }
 
 func TestAuthorizationCodeSuccessStartsTheChain(t *testing.T) {
@@ -544,19 +553,57 @@ func TestAuthorizationCodeSuccessStartsTheChain(t *testing.T) {
 	}
 }
 
-func TestNoSuccessLineWhenClientVanishedBeforeIssue(t *testing.T) {
-	srv, ts := newTestHTTPServer(t, "pw")
-	id, _ := registerClient(t, ts.URL)
-	buf := captureLog(t)
+// codeGrant seeds an authorization code for a registered client and redeems it
+// through the /token handler, as a client would.
+func codeGrant(t *testing.T, srv *Server, clientID, redirectURI string) int {
+	t.Helper()
+	verifier := oauth2.GenerateVerifier()
 	srv.mu.Lock()
-	srv.removeClientLocked(id)
+	srv.codes["code-"+clientID] = &authCode{
+		ClientID:            clientID,
+		RedirectURI:         redirectURI,
+		CodeChallenge:       oauth2.S256ChallengeFromVerifier(verifier),
+		CodeChallengeMethod: "S256",
+		ExpiresAt:           time.Now().Add(time.Minute),
+	}
 	srv.mu.Unlock()
-	if _, _, ok := srv.issueTokenPair(httptest.NewRecorder(), id, ""); ok {
-		t.Fatal("issued a pair for a removed client")
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {clientID},
+		"code":          {"code-" + clientID},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	srv.handleToken(rec, req)
+	return rec.Code
+}
+
+// The success line must follow the issue, not precede it: when no pair is
+// issued the log must not claim success.
+func TestNoSuccessLineWhenNothingWasIssued(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	id, redirectURI := registerClient(t, ts.URL)
+	buf := captureLog(t)
+
+	orig := readRandom
+	t.Cleanup(func() { readRandom = orig })
+	readRandom = func([]byte) (int, error) { return 0, errors.New("entropy unavailable") }
+	if status := codeGrant(t, srv, id, redirectURI); status != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500", status)
 	}
 	if strings.Contains(buf.String(), "success") {
-		t.Fatalf("success logged for a removed client: %q", buf.String())
+		t.Fatalf("success logged although no pair was issued: %q", buf.String())
 	}
+
+	readRandom = orig
+	buf.Reset()
+	if status := codeGrant(t, srv, id, redirectURI); status != http.StatusOK {
+		t.Fatalf("status %d, want 200", status)
+	}
+	onlyLine(t, buf, "token authorization_code: success")
 }
 
 // bearerGet sends one /mcp request through RequireBearer.
@@ -719,6 +766,18 @@ func TestNoRawTokenInAnyLogLine(t *testing.T) {
 	}
 }
 
+func TestBearerRejectionClipsPath(t *testing.T) {
+	srv := newBareServer(t)
+	h := srv.RequireBearer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	buf := captureLog(t)
+	req := httptest.NewRequest(http.MethodGet, "/"+strings.Repeat("p", 500), nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if strings.Contains(buf.String(), strings.Repeat("p", 250)) {
+		t.Fatal("request path not clipped")
+	}
+}
+
 func TestRegisterLogsCallerAndSoftwareWithoutChangingResponse(t *testing.T) {
 	srv := newBareServer(t)
 	register := func(extra map[string]any) (int, map[string]any) {
@@ -774,7 +833,22 @@ func TestRegisterLogsCallerAndSoftwareWithoutChangingResponse(t *testing.T) {
 func TestPersistedFilesKeepTheirFields(t *testing.T) {
 	cfg := testConfig(t.TempDir(), "pw")
 	srv, ts := newTestHTTPServerWithConfig(t, cfg)
-	owner, refresh := connectedClient(t, srv, ts)
+	// Register with software_id/version so a regression that persisted them
+	// would show up in the clients file.
+	regBody := `{"client_name":"c","redirect_uris":["http://client.example/callback"],"token_endpoint_auth_method":"none","software_id":"software-marker","software_version":"9.9.9"}`
+	resp, err := http.Post(ts.URL+"/register", "application/json", strings.NewReader(regBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg struct {
+		ClientID string `json:"client_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&reg); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	owner := reg.ClientID
+	_, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, owner, "http://client.example/callback", "pw")
 	refreshRequest(t, srv, owner, refresh) // leaves a superseded and a current token
 
 	raw, err := os.ReadFile(cfg.RefreshTokensFile)
@@ -807,9 +881,54 @@ func TestPersistedFilesKeepTheirFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"family", "Family", "software", "Software", "generation", "Generation"} {
+	for _, field := range []string{"family", "Family", "software", "Software", "9.9.9", "generation", "Generation"} {
 		if bytes.Contains(clients, []byte(field)) {
 			t.Errorf("clients file contains %q", field)
+		}
+	}
+}
+
+// software_id and software_version are only logged, so a client that sends
+// them as something other than a string must still register.
+func TestRegisterAcceptsNonStringSoftwareFields(t *testing.T) {
+	srv := newBareServer(t)
+	for _, extra := range []string{`"software_id": 123`, `"software_version": {"major": 1}`, `"software_id": null, "software_version": [1]`} {
+		body := `{"client_name":"c","redirect_uris":["http://client.example/callback"],` + extra + `}`
+		req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.handleRegister(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Errorf("%s: status %d, want 201", extra, rec.Code)
+		}
+	}
+}
+
+func TestRegisterLogsQuoteAuthMethodAndFailureCallers(t *testing.T) {
+	srv := newBareServer(t)
+	buf := captureLog(t)
+	body := `{"redirect_uris":["http://client.example/callback"],"token_endpoint_auth_method":"none\noh-my-graph/auth: refresh: forged"}`
+	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(body))
+	req.Header.Set("User-Agent", "probe/1")
+	srv.handleRegister(httptest.NewRecorder(), req)
+	if strings.Count(buf.String(), "\n") != 2 || len(parseLog(buf.String(), "refresh: client_id")) != 0 {
+		t.Fatalf("auth method forged a log line: %q", buf.String())
+	}
+
+	// Failure lines name the caller too.
+	for _, bad := range []string{`{`, `{"redirect_uris":[]}`, `{"redirect_uris":["::bad"]}`} {
+		buf.Reset()
+		req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(bad))
+		req.Header.Set("User-Agent", "probe/1")
+		srv.handleRegister(httptest.NewRecorder(), req)
+		if !strings.Contains(buf.String(), `ua="probe/1"`) {
+			t.Errorf("%s: failure line lacks the caller: %q", bad, buf.String())
+		}
+		for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+			if strings.Contains(l, "register: rejected") || strings.Contains(l, "malformed JSON") {
+				if !strings.Contains(l, "remote=") {
+					t.Errorf("%s: line without remote: %q", bad, l)
+				}
+			}
 		}
 	}
 }

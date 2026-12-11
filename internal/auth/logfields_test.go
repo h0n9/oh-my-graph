@@ -42,6 +42,14 @@ func TestClipKeepsValidUTF8(t *testing.T) {
 	if len(out) > logFieldMax || strings.ToValidUTF8(out, "?") != out {
 		t.Fatalf("clip produced %d bytes / invalid UTF-8", len(out))
 	}
+	// Bytes that were already invalid are kept, not silently dropped.
+	if got := clip("a\xffb"); got != "a\xffb" {
+		t.Fatalf("clip changed a short string: %q", got)
+	}
+	long := "\xff" + strings.Repeat("x", 300)
+	if got := clip(long); len(got) != logFieldMax || got[0] != 0xff {
+		t.Fatalf("clip dropped an invalid byte inside the prefix: len %d", len(got))
+	}
 }
 
 func TestFamilyID(t *testing.T) {
