@@ -30,20 +30,8 @@ func main() {
 	port := flag.Int("port", 7780, "HTTP listen port")
 	data := flag.String("data", "", "data directory (default: ~/.oh-my-graph)")
 	authEnabled := flag.Bool("auth", false, "require owner auth (OAuth 2.1 DCR+PKCE bearer on /mcp and /omg-mcp, owner-session cookie login on the viz UI) using a shared passphrase; reads OMG_ISSUER and OMG_OWNER_PASSPHRASE")
-	replayWindow := flag.Duration("refresh-retry-window", auth.DefaultReplayGrace, "with --auth: how long a client may retry a refresh token it already used, e.g. when the response was lost (0 turns retries off; max "+auth.MaxReplayGrace.String()+"). A leaked, already-used refresh token also works for this long")
 	flag.Parse()
 
-	replayGrace, err := auth.ReplayGraceFromUser(*replayWindow)
-	if err != nil {
-		log.Fatalf("oh-my-graph: --refresh-retry-window: %v", err)
-	}
-	if !*authEnabled {
-		flag.Visit(func(f *flag.Flag) {
-			if f.Name == "refresh-retry-window" {
-				log.Printf("oh-my-graph: --refresh-retry-window has no effect without --auth")
-			}
-		})
-	}
 	dir := resolveDir(*data)
 	mgr := graph.NewManager(dir)
 
@@ -63,7 +51,6 @@ func main() {
 			OwnerPassphrase:   passphrase,
 			ClientsFile:       filepath.Join(dir, "oauth-clients.json"),
 			RefreshTokensFile: filepath.Join(dir, "oauth-refresh-tokens.enc"),
-			ReplayGrace:       replayGrace,
 		})
 		authSrv.RegisterRoutes(mux)
 		mcpHandler = authSrv.RequireBearer(mcpServer)

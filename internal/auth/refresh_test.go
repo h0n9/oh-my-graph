@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -98,62 +97,36 @@ func TestRefreshUnknownTokenChangesNothing(t *testing.T) {
 	}
 }
 
-// After a restart right behind a refresh, the new token works and a retry of
-// the old one is still answered with the same successor (replay survives).
-func TestRefreshRotationAndReplaySurviveRestart(t *testing.T) {
-	dir := t.TempDir()
-	cfg := testConfig(dir, "pw")
-	srv, ts := newTestHTTPServerWithConfig(t, cfg)
-	owner, refresh := connectedClient(t, srv, ts)
-
-	status, body := refreshRequest(t, srv, owner, refresh)
-	if status != http.StatusOK {
-		t.Fatalf("refresh: %d %v", status, body)
+func tokenField(t *testing.T, body map[string]any, k string) string {
+	t.Helper()
+	v, _ := body[k].(string)
+	if v == "" {
+		t.Fatalf("response has no %s: %v", k, body)
 	}
-	newRefresh, _ := body["refresh_token"].(string)
-
-	restarted := newTestServer(t, cfg)
-	status, body = refreshRequest(t, restarted, owner, refresh)
-	if status != http.StatusOK || body["refresh_token"] != newRefresh {
-		t.Fatalf("replay after restart: %d %v, want 200 with the same successor", status, body)
-	}
-	if status, body := refreshRequest(t, restarted, owner, newRefresh); status != http.StatusOK {
-		t.Fatalf("new token lost across restart: %d %v", status, body)
-	}
+	return v
 }
 
-// Many concurrent refreshes with the same token: the first rotates, the rest
-// are replays, and every caller gets the same successor.
-func TestConcurrentRefreshWithSameTokenAllGetSameSuccessor(t *testing.T) {
-	srv, ts := newTestHTTPServer(t, "pw")
-	owner, refresh := connectedClient(t, srv, ts)
+// accessTokenWorks reports whether RequireBearer accepts access.
+func accessTokenWorks(srv *Server, access string) bool {
+	h := srv.RequireBearer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+access)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code == http.StatusOK
+}
 
-	const n = 20
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	successors := map[string]int{}
-	failures := 0
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			// refreshRequest never calls t.Fatal, so it is safe off the test goroutine.
-			status, body := refreshRequest(t, srv, owner, refresh)
-			mu.Lock()
-			defer mu.Unlock()
-			if status != http.StatusOK {
-				failures++
-				return
-			}
-			next, _ := body["refresh_token"].(string)
-			successors[next]++
-		}()
-	}
-	wg.Wait()
-	if failures != 0 || len(successors) != 1 {
-		t.Fatalf("failures=%d distinct successors=%d, want 0 and 1", failures, len(successors))
-	}
-	if got := refreshTokenCount(srv); got != 2 {
-		t.Fatalf("refresh token count = %d, want 2 (superseded + successor)", got)
-	}
+// refreshBasic is refreshRequest for a confidential client that authenticates
+// with HTTP Basic.
+func refreshBasic(t *testing.T, srv *Server, clientID, secret, refresh string) (int, map[string]any) {
+	t.Helper()
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}}
+	req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(clientID, secret)
+	rec := httptest.NewRecorder()
+	srv.handleToken(rec, req)
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	return rec.Code, body
 }

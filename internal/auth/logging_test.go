@@ -34,49 +34,21 @@ func TestRefreshOutcomesAreLogged(t *testing.T) {
 	intruder, _ := registerClient(t, ts.URL)
 	buf := captureLog(t)
 
-	// Order matters: "retry" needs "first use" to have happened, and "window
-	// over" ages the token the earlier cases already redeemed. It goes last
-	// because it moves the token past its window; later cases would see
-	// replay_window_over instead of their own outcome.
-	key := srv.successorKey
+	// Order matters: "reuse" needs "first use" to have happened, and it revokes
+	// the whole chain, so it goes last.
 	cases := []struct {
 		name    string
 		client  string
 		token   string
-		prepare func()
 		outcome string
 	}{
-		{"first use", owner, refresh, nil, "outcome=ok"},
-		{"retry", owner, refresh, nil, "outcome=replayed"},
-		{"unknown", owner, "no-such-token", nil, "outcome=unknown_token"},
-		{"wrong client", intruder, refresh, nil, "outcome=client_mismatch"},
-		{"unknown client", "nobody", refresh, nil, "outcome=client_auth_failed"},
-		{"successor gone", owner, refresh, func() {
-			supersedeAt(srv, refresh, time.Now())
-			srv.mu.Lock()
-			for h, rt := range srv.refreshTokens {
-				if !rt.superseded() {
-					delete(srv.refreshTokens, h)
-				}
-			}
-			srv.mu.Unlock()
-		}, "outcome=replay_no_successor"},
-		{"no successor key", owner, refresh, func() {
-			srv.mu.Lock()
-			srv.successorKey = nil
-			srv.mu.Unlock()
-		}, "outcome=replay_unavailable"},
-		{"window over", owner, refresh, func() {
-			srv.mu.Lock()
-			srv.successorKey = key
-			srv.mu.Unlock()
-			supersedeAt(srv, refresh, time.Now().Add(-DefaultReplayGrace-time.Second))
-		}, "outcome=replay_window_over"},
+		{"first use", owner, refresh, "outcome=ok"},
+		{"unknown", owner, "no-such-token", "outcome=unknown_token"},
+		{"wrong client", intruder, refresh, "outcome=client_mismatch"},
+		{"unknown client", "nobody", refresh, "outcome=client_auth_failed"},
+		{"reuse", owner, refresh, "outcome=reuse_detected"},
 	}
 	for _, c := range cases {
-		if c.prepare != nil {
-			c.prepare()
-		}
 		buf.Reset()
 		refreshRequest(t, srv, c.client, c.token)
 		if out := buf.String(); !strings.Contains(out, c.outcome) {
@@ -203,9 +175,6 @@ func TestStartupIsQuietWhenTokensLoad(t *testing.T) {
 	if strings.Contains(buf.String(), "WARNING") {
 		t.Fatalf("unexpected warning on a healthy restart: %q", buf.String())
 	}
-	if !strings.Contains(buf.String(), "refresh retry window: "+DefaultReplayGrace.String()) {
-		t.Fatalf("startup log does not state the retry window: %q", buf.String())
-	}
 }
 
 func TestRefreshLogMarksAMissingToken(t *testing.T) {
@@ -218,20 +187,9 @@ func TestRefreshLogMarksAMissingToken(t *testing.T) {
 	}
 }
 
-// Cases the main table does not cover: chain advanced, the Basic-auth client
-// id, and internal_error.
-func TestRefreshOutcomesChainAdvancedBasicAuthAndInternalError(t *testing.T) {
-	t.Run("chain advanced", func(t *testing.T) {
-		srv, ts := newTestHTTPServer(t, "pw")
-		owner, a := connectedClient(t, srv, ts)
-		_, r1 := refreshRequest(t, srv, owner, a)
-		refreshRequest(t, srv, owner, tokenField(t, r1, "refresh_token"))
-		buf := captureLog(t)
-		refreshRequest(t, srv, owner, a)
-		if !strings.Contains(buf.String(), "outcome=replay_chain_advanced") {
-			t.Fatalf("log %q lacks replay_chain_advanced", buf.String())
-		}
-	})
+// Cases the main table does not cover: the Basic-auth client id and
+// internal_error.
+func TestRefreshOutcomesBasicAuthAndInternalError(t *testing.T) {
 	t.Run("basic auth failure names the claimed client", func(t *testing.T) {
 		srv, ts := newTestHTTPServer(t, "pw")
 		_, refresh := connectedClient(t, srv, ts)
@@ -359,7 +317,6 @@ func TestRefreshLogFieldsPerOutcome(t *testing.T) {
 	wantField(t, l, "outcome", "ok")
 	wantField(t, l, "family", fam)
 	wantField(t, l, "successor", digest(next))
-	wantField(t, l, "successor_state", "new")
 	wantField(t, l, "at", digest(access))
 	wantField(t, l, "since_rotated_ms", "-")
 	wantField(t, l, "status", "200")
@@ -378,22 +335,24 @@ func TestRefreshLogFieldsPerOutcome(t *testing.T) {
 	wantField(t, l, "family", fam)
 	wantField(t, l, "successor", digest(tokenField(t, second, "refresh_token")))
 
-	// Retry of the first token: the same successor as before, now already used.
+	// Presenting the first token again is reuse: the chain is revoked and the
+	// line says what went. refresh and next are used; second's refresh token is
+	// the one active token; the access tokens of all three redemptions are live.
 	buf.Reset()
 	status, retry := refreshRequestFrom(t, srv, owner, refresh, "claude.ai/web", "198.51.100.9")
 	l = onlyLine(t, buf, "refresh: client_id")
-	if status != http.StatusBadRequest {
-		t.Fatalf("retry after the chain advanced: status %d %v", status, retry)
+	if status != http.StatusBadRequest || retry["error"] != "invalid_grant" {
+		t.Fatalf("reuse: status %d %v, want 400 invalid_grant", status, retry)
 	}
-	wantField(t, l, "outcome", "replay_chain_advanced")
+	wantField(t, l, "outcome", "reuse_detected")
 	wantField(t, l, "family", fam)
-	wantField(t, l, "successor", digest(next))
-	wantField(t, l, "successor_state", "redeemed")
+	wantField(t, l, "revoked_refresh", "1")
+	wantField(t, l, "revoked_access", "3") // the connect, first and second refresh
 	wantField(t, l, "status", "400")
 	wantField(t, l, "xff", "198.51.100.9")
 	wantField(t, l, "ua", "claude.ai/web")
 	if l["since_rotated_ms"] == "-" || l["since_rotated_ms"] == "" {
-		t.Errorf("a retry of a rotated token must say how long ago it rotated: %v", l)
+		t.Errorf("reuse must say how long ago the token rotated: %v", l)
 	}
 
 	// Wrong client: described by the token's own chain, with its real owner.
@@ -410,7 +369,6 @@ func TestRefreshLogFieldsPerOutcome(t *testing.T) {
 	l = onlyLine(t, buf, "refresh: client_id")
 	wantField(t, l, "outcome", "unknown_token")
 	wantField(t, l, "family", "-")
-	wantField(t, l, "successor_state", "-")
 	wantField(t, l, "status", "400")
 
 	buf.Reset()
@@ -418,44 +376,6 @@ func TestRefreshLogFieldsPerOutcome(t *testing.T) {
 	l = onlyLine(t, buf, "refresh: client_id")
 	wantField(t, l, "outcome", "client_auth_failed")
 	wantField(t, l, "status", "401")
-}
-
-func TestRefreshRetryLogsSameSuccessorAndFamily(t *testing.T) {
-	srv, ts := newTestHTTPServer(t, "pw")
-	owner, refresh := connectedClient(t, srv, ts)
-	buf := captureLog(t)
-
-	_, first := refreshRequest(t, srv, owner, refresh)
-	buf.Reset()
-	status, again := refreshRequest(t, srv, owner, refresh)
-	if status != http.StatusOK {
-		t.Fatalf("retry: %d %v", status, again)
-	}
-	l := onlyLine(t, buf, "refresh: client_id")
-	wantField(t, l, "outcome", "replayed")
-	wantField(t, l, "family", familyOf(srv, refresh))
-	wantField(t, l, "successor", digest(tokenField(t, first, "refresh_token")))
-	wantField(t, l, "successor_state", "current")
-	wantField(t, l, "at", digest(tokenField(t, again, "access_token")))
-	wantField(t, l, "status", "200")
-}
-
-func TestRefreshSuccessorStateMissing(t *testing.T) {
-	srv, ts := newTestHTTPServer(t, "pw")
-	owner, refresh := connectedClient(t, srv, ts)
-	refreshRequest(t, srv, owner, refresh)
-	srv.mu.Lock()
-	for h, rt := range srv.refreshTokens {
-		if !rt.superseded() {
-			delete(srv.refreshTokens, h)
-		}
-	}
-	srv.mu.Unlock()
-	buf := captureLog(t)
-	refreshRequest(t, srv, owner, refresh)
-	l := onlyLine(t, buf, "refresh: client_id")
-	wantField(t, l, "outcome", "replay_no_successor")
-	wantField(t, l, "successor_state", "missing")
 }
 
 // A token from a file written before ConnectedAt existed must land in the same
@@ -496,24 +416,6 @@ func TestRefreshLogOneLineWithHostileHeaders(t *testing.T) {
 	if strings.Contains(out, strings.Repeat("A", 250)) {
 		t.Fatal("ua not clipped to 200 bytes")
 	}
-}
-
-func TestRefreshSuccessorStateExpired(t *testing.T) {
-	srv, ts := newTestHTTPServer(t, "pw")
-	owner, refresh := connectedClient(t, srv, ts)
-	refreshRequest(t, srv, owner, refresh)
-	srv.mu.Lock()
-	for _, rt := range srv.refreshTokens {
-		if !rt.superseded() {
-			rt.ExpiresAt = time.Now().Add(-time.Minute)
-		}
-	}
-	srv.mu.Unlock()
-	buf := captureLog(t)
-	refreshRequest(t, srv, owner, refresh)
-	l := onlyLine(t, buf, "refresh: client_id")
-	wantField(t, l, "outcome", "replay_no_successor")
-	wantField(t, l, "successor_state", "expired")
 }
 
 func TestRefreshLogClipsClientID(t *testing.T) {
@@ -744,14 +646,13 @@ func TestNoRawTokenInAnyLogLine(t *testing.T) {
 	bearerGet(srv, access, "ua")
 	_, body := refreshRequest(t, srv, id, refresh)
 	secrets = append(secrets, tokenField(t, body, "access_token"), tokenField(t, body, "refresh_token"))
-	_, again := refreshRequest(t, srv, id, refresh) // retry
-	secrets = append(secrets, tokenField(t, again, "access_token"))
 	bearerGet(srv, access, "ua") // after rotation
 	bearerGet(srv, tokenField(t, body, "access_token"), "ua")
 	srv.mu.Lock()
 	srv.tokens[access].ExpiresAt = time.Now().Add(-time.Second)
 	srv.mu.Unlock()
-	bearerGet(srv, access, "ua") // rejected
+	bearerGet(srv, access, "ua")        // rejected
+	refreshRequest(t, srv, id, refresh) // reuse: revokes the chain
 	bearerGet(srv, "not-a-token-1234567890", "ua")
 	refreshRequest(t, srv, id, "not-a-token-0987654321")
 
@@ -850,7 +751,7 @@ func TestPersistedFilesKeepTheirFields(t *testing.T) {
 	resp.Body.Close()
 	owner := reg.ClientID
 	_, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, owner, "http://client.example/callback", "pw")
-	refreshRequest(t, srv, owner, refresh) // leaves a superseded and a current token
+	refreshRequest(t, srv, owner, refresh) // leaves a used and a current token
 
 	raw, err := os.ReadFile(cfg.RefreshTokensFile)
 	if err != nil {
@@ -866,10 +767,10 @@ func TestPersistedFilesKeepTheirFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(tokens) != 2 {
-		t.Fatalf("want a superseded and a current token, got %d", len(tokens))
+		t.Fatalf("want a used and a current token, got %d", len(tokens))
 	}
 	// The exact set: nothing added by the logging, nothing lost.
-	want := []string{"ClientID", "ConnectedAt", "ExpiresAt", "IssuedAt", "LastUsedAt", "Nonce", "Scope", "SupersededAt"}
+	want := []string{"ClientID", "ConnectedAt", "ExpiresAt", "IssuedAt", "LastUsedAt", "Scope", "SupersededAt"}
 	for h, rt := range tokens {
 		var got []string
 		for k := range rt {
