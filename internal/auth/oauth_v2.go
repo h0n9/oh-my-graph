@@ -39,10 +39,10 @@
 // active refresh token(s) of the chain the token belongs to together with the
 // access tokens issued from it (the "access authorization grant associated with
 // it"), persists that, and answers invalid_grant. The client must authorize
-// again. Other chains, and other clients, are
-// untouched. Parallel refreshes with one token are therefore not supported: the
-// first rotates, the second is reuse. Every refresh logs its outcome
-// (refreshLog), which is how to tell these cases apart.
+// again. Other chains, and other clients, are untouched. Parallel refreshes
+// with one token are therefore not supported: the first rotates, the second is
+// reuse. Every refresh logs its outcome (refreshLog), which is how to tell
+// these cases apart.
 //
 // Saving the token file is best-effort, as everywhere in this package: if a
 // write fails, the rotation or revocation still holds in memory but is lost on
@@ -1556,7 +1556,8 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 
 	if old.used() {
 		// A used token is never honoured again, whatever the reason it comes
-		// back: revoke the chain's active refresh tokens and access tokens (see the package doc).
+		// back: revoke the chain's active refresh tokens and access tokens
+		// (see the package doc).
 		s.revokeChainLocked(c, old, &ev)
 		persistErr := s.persistRefreshTokensLocked()
 		s.mu.Unlock()
