@@ -26,10 +26,9 @@ func rotate(t *testing.T, srv *Server, clientID, refresh string) (access, next s
 	return tokenField(t, body, "access_token"), tokenField(t, body, "refresh_token")
 }
 
-// A used token is refused, and the refusal revokes the chain's active refresh
-// token (the one that replaced it). Access tokens are not revoked: they stay
-// valid until they expire.
-func TestReuseRevokesActiveRefreshTokensOnly(t *testing.T) {
+// A used token is refused, and the refusal revokes the chain: its active
+// refresh token (the one that replaced it) and the access tokens issued from it.
+func TestReuseRevokesRefreshAndAccessTokensOfChain(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, r0 := connectedClient(t, srv, ts)
 	a1, r1 := rotate(t, srv, owner, r0)
@@ -43,8 +42,8 @@ func TestReuseRevokesActiveRefreshTokensOnly(t *testing.T) {
 
 	status, body = refreshRequest(t, srv, owner, r2)
 	wantInvalidGrant(t, status, body, "the chain's newest token after reuse")
-	if !accessTokenWorks(srv, a1) || !accessTokenWorks(srv, a2) {
-		t.Fatal("reuse revoked an access token; only refresh tokens may be revoked")
+	if accessTokenWorks(srv, a1) || accessTokenWorks(srv, a2) {
+		t.Fatal("an access token of the revoked chain still works")
 	}
 }
 
@@ -70,9 +69,7 @@ func TestReuseKeepsUsedMarkersAndDropsLiveTokens(t *testing.T) {
 	l := onlyLine(t, buf, "refresh: client_id")
 	wantField(t, l, "outcome", "reuse_detected")
 	wantField(t, l, "revoked_refresh", "0")
-	if _, has := l["revoked_access"]; has {
-		t.Errorf("revoked_access is no longer logged: %v", l)
-	}
+	wantField(t, l, "revoked_access", "0")
 }
 
 // The old retry behaviour is gone: presenting a used token never succeeds, not
@@ -196,6 +193,13 @@ func TestParallelRefreshFirstWinsRestAreReuse(t *testing.T) {
 	if revoked["1"] != 1 || revoked["0"] != n-2 {
 		t.Fatalf("revoked_refresh counts = %v, want one 1 and %d zeros", revoked, n-2)
 	}
+	access := map[string]int{}
+	for _, l := range parseLog(buf.String(), "outcome=reuse_detected") {
+		access[l["revoked_access"]]++
+	}
+	if access["2"] != 1 || access["0"] != n-2 { // the connect's and the winner's
+		t.Fatalf("revoked_access counts = %v, want one 2 and %d zeros", access, n-2)
+	}
 	if got := refreshTokenCount(srv); got != 1 {
 		t.Fatalf("refresh token count = %d, want 1 (the used marker)", got)
 	}
@@ -276,12 +280,24 @@ func TestReuseRevokesLegacyChainsTogether(t *testing.T) {
 	for _, raw := range []string{a0, a1, b0, b1} {
 		srv.refreshTokens[hashToken(raw)].ConnectedAt = time.Time{}
 	}
+	// Their access tokens were minted with the real family; as after a restart
+	// from such a file, they carry the fallback one instead.
+	legacy := familyID(owner, srv.clients[owner].CreatedAt)
+	for _, at := range srv.tokens {
+		for _, raw := range []string{a0, a1, b0, b1} {
+			if at.RefreshHash == hashToken(raw) {
+				at.Family = legacy
+			}
+		}
+	}
 	srv.mu.Unlock()
 
 	buf := captureLog(t)
 	status, body := refreshRequest(t, srv, owner, a0)
 	wantInvalidGrant(t, status, body, "reuse of a legacy chain")
-	wantField(t, onlyLine(t, buf, "refresh: client_id"), "revoked_refresh", "2")
+	l := onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "revoked_refresh", "2")
+	wantField(t, l, "revoked_access", "4") // the connect and the first refresh of chains a and b
 
 	if status, body := refreshRequest(t, srv, owner, b1); status != http.StatusBadRequest {
 		t.Fatalf("the client's other legacy chain survived: %d %v", status, body)

@@ -36,9 +36,10 @@
 // That is reuse: either the client lost its new token and retries, or someone
 // holds a copy of a token the client already spent, and the server cannot tell
 // which. It treats both the same way (OAuth 2.1, section 4.3.1) and revokes the
-// active refresh token(s) of the chain the token belongs to, persists that, and
-// answers invalid_grant. Access tokens are not revoked; they expire within an
-// hour. The client must authorize again. Other chains, and other clients, are
+// active refresh token(s) of the chain the token belongs to together with the
+// access tokens issued from it (the "access authorization grant associated with
+// it"), persists that, and answers invalid_grant. The client must authorize
+// again. Other chains, and other clients, are
 // untouched. Parallel refreshes with one token are therefore not supported: the
 // first rotates, the second is reuse. Every refresh logs its outcome
 // (refreshLog), which is how to tell these cases apart.
@@ -1469,9 +1470,9 @@ type refreshLog struct {
 	at           string // digest of the access token returned
 	tokenClient  string // owner of the presented token, only for client_mismatch
 
-	// How many active refresh tokens a reuse_detected revoked. Printed only
-	// for that outcome.
-	revokedRefresh int
+	// What a reuse_detected revoked: active refresh tokens and live access
+	// tokens of the presented token's chain. Printed only for that outcome.
+	revokedRefresh, revokedAccess int
 }
 
 func dash(s string) string {
@@ -1493,7 +1494,7 @@ func (ev refreshLog) print(r *http.Request) {
 		extra = fmt.Sprintf(" token_client=%q", ev.tokenClient)
 	}
 	if ev.outcome == "reuse_detected" {
-		extra += fmt.Sprintf(" revoked_refresh=%d", ev.revokedRefresh)
+		extra += fmt.Sprintf(" revoked_refresh=%d revoked_access=%d", ev.revokedRefresh, ev.revokedAccess)
 	}
 	log.Printf("oh-my-graph/auth: refresh: client_id=%q outcome=%s token=%s duration=%s family=%s successor=%s token_age_ms=%s since_rotated_ms=%s at=%s status=%d%s %s",
 		clip(ev.clientID), ev.outcome, tok, time.Since(ev.start).Round(time.Millisecond),
@@ -1555,7 +1556,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 
 	if old.used() {
 		// A used token is never honoured again, whatever the reason it comes
-		// back: revoke the active refresh tokens of its chain (see the package doc).
+		// back: revoke its chain: active refresh tokens and access tokens (see the package doc).
 		s.revokeChainLocked(c, old, &ev)
 		persistErr := s.persistRefreshTokensLocked()
 		s.mu.Unlock()
@@ -1604,11 +1605,10 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 
 // revokeChainLocked revokes the refresh-token chain old belongs to: every
 // refresh token of the same client and connection (familyID) that has not been
-// used yet. Access tokens are not revoked: they are short-lived and expire on
-// their own. Used entries stay as markers until they expire; they are already
-// unusable. Other chains and other clients are untouched, and the client
-// registration stays. It records the count in ev. The caller must hold s.mu and
-// persists afterwards.
+// used yet, and every access token issued from that chain. Used entries stay as
+// markers until they expire; they are already unusable. Other chains and other
+// clients are untouched, and the client registration stays. It records the
+// counts in ev. The caller must hold s.mu and persists afterwards.
 func (s *Server) revokeChainLocked(c *client, old *refreshToken, ev *refreshLog) {
 	family := familyID(c.ID, connectedAtOf(old, c))
 	for hash, rt := range s.refreshTokens {
@@ -1617,6 +1617,12 @@ func (s *Server) revokeChainLocked(c *client, old *refreshToken, ev *refreshLog)
 		}
 		delete(s.refreshTokens, hash)
 		ev.revokedRefresh++
+	}
+	for tok, at := range s.tokens {
+		if at.ClientID == c.ID && at.Family == family {
+			delete(s.tokens, tok)
+			ev.revokedAccess++
+		}
 	}
 }
 
