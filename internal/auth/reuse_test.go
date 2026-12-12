@@ -25,9 +25,10 @@ func rotate(t *testing.T, srv *Server, clientID, refresh string) (access, next s
 	return tokenField(t, body, "access_token"), tokenField(t, body, "refresh_token")
 }
 
-// A used token is refused, and the refusal revokes its whole chain: the token
-// that replaced it, and every access token issued along the way.
-func TestReuseRevokesWholeChain(t *testing.T) {
+// A used token is refused, and the refusal revokes the chain's active refresh
+// token (the one that replaced it). Access tokens are not revoked: they stay
+// valid until they expire.
+func TestReuseRevokesActiveRefreshTokensOnly(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, r0 := connectedClient(t, srv, ts)
 	a1, r1 := rotate(t, srv, owner, r0)
@@ -41,8 +42,8 @@ func TestReuseRevokesWholeChain(t *testing.T) {
 
 	status, body = refreshRequest(t, srv, owner, r2)
 	wantInvalidGrant(t, status, body, "the chain's newest token after reuse")
-	if accessTokenWorks(srv, a1) || accessTokenWorks(srv, a2) {
-		t.Fatal("an access token of the revoked chain still works")
+	if !accessTokenWorks(srv, a1) || !accessTokenWorks(srv, a2) {
+		t.Fatal("reuse revoked an access token; only refresh tokens may be revoked")
 	}
 }
 
@@ -68,7 +69,9 @@ func TestReuseKeepsUsedMarkersAndDropsLiveTokens(t *testing.T) {
 	l := onlyLine(t, buf, "refresh: client_id")
 	wantField(t, l, "outcome", "reuse_detected")
 	wantField(t, l, "revoked_refresh", "0")
-	wantField(t, l, "revoked_access", "0")
+	if _, has := l["revoked_access"]; has {
+		t.Errorf("revoked_access is no longer logged: %v", l)
+	}
 }
 
 // The old retry behaviour is gone: presenting a used token never succeeds, not

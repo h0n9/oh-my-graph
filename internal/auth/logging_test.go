@@ -335,9 +335,9 @@ func TestRefreshLogFieldsPerOutcome(t *testing.T) {
 	wantField(t, l, "family", fam)
 	wantField(t, l, "successor", digest(tokenField(t, second, "refresh_token")))
 
-	// Presenting the first token again is reuse: the chain is revoked and the
-	// line says what went. refresh is used, next is used, second's refresh
-	// token is the one live token; the access tokens of all three are live.
+	// Presenting the first token again is reuse: the chain's active refresh
+	// token is revoked and the line says so. refresh is used, next is used, second's refresh
+	// token is the one active token.
 	buf.Reset()
 	status, retry := refreshRequestFrom(t, srv, owner, refresh, "claude.ai/web", "198.51.100.9")
 	l = onlyLine(t, buf, "refresh: client_id")
@@ -347,7 +347,6 @@ func TestRefreshLogFieldsPerOutcome(t *testing.T) {
 	wantField(t, l, "outcome", "reuse_detected")
 	wantField(t, l, "family", fam)
 	wantField(t, l, "revoked_refresh", "1")
-	wantField(t, l, "revoked_access", "3") // the connect, first and second refresh
 	wantField(t, l, "status", "400")
 	wantField(t, l, "xff", "198.51.100.9")
 	wantField(t, l, "ua", "claude.ai/web")
