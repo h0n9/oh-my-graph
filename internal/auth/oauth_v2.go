@@ -30,38 +30,23 @@
 // yields hashes, not directly usable credentials. See hashToken's doc
 // comment for why no salt/HMAC is needed here.
 //
-// Refresh tokens rotate on every use, but a used token is not forgotten at
-// once. A client whose refresh response was lost (a host cold-waking, a
-// timeout) or that raced itself retries with the token it already spent; if
-// that were rejected the client would write the whole connection off. So a
-// redeemed token is kept, marked superseded, for the replay window
-// (Server.replayGrace, DefaultReplayGrace unless configured), and a retry
-// inside that window gets the same successor again plus a fresh access token.
+// Refresh tokens are strictly single use. Redeeming one issues its successor
+// and marks it used (refreshToken.UsedAt); the entry is kept, also across
+// restarts, until its own expiry so that presenting it again is recognised.
+// That is reuse: either the client lost its new token and retries, or someone
+// holds a copy of a token the client already spent, and the server cannot tell
+// which. It treats both the same way (OAuth 2.1, section 4.3.1) and revokes the
+// whole chain the token belongs to -- every refresh token and every access token
+// issued from it -- persists that, and answers invalid_grant. The client must
+// authorize again. Other chains, and other clients, are untouched. Parallel
+// refreshes with one token are therefore not supported: the first rotates, the
+// second is reuse. Every refresh logs its outcome (logRefresh), which is how to
+// tell these cases apart.
 //
-// To return the same successor without ever storing a raw refresh token, the
-// successor is derived rather than random: an HMAC of the redeemed token and
-// that token's own random nonce (refreshToken.Nonce), keyed from the token
-// file's encryption key (deriveSuccessor). On disk (encrypted) that adds only
-// the nonce and the SupersededAt time to each entry; after the window the
-// entry, and with it the nonce, is purged on the next save or prune, or
-// dropped when the file is loaded. A retry after the window, from another
-// client, once the successor has itself been redeemed, or once the successor
-// is gone is an ordinary invalid_grant (a revoked client fails client
-// authentication first). Every refresh logs its outcome (logRefresh), which is
-// how to tell these cases apart.
-//
-// The trade-off: a refresh token that leaks is honoured for replayGrace after
-// the real client has used it, so strict single use is given up. The
-// window is short and a copied token cannot walk the chain further than one
-// hop. Someone holding a copy of the current token can still keep following
-// the chain alongside the legitimate client, as long as each refreshes within
-// replayGrace of the other; before this window, the first rotation cut the
-// other copy off.
-//
-// Downgrading to a build without this scheme reads superseded entries as
-// current ones: each client's most recently used refresh token, if it is still
-// on disk (it stays until a save after its replay window), can become valid
-// again until it is used or expires.
+// Downgrading to a build before v0.20.0 reads used entries as current ones
+// (they are stored under the SupersededAt key, see refreshToken.UsedAt), so a
+// client's most recently used refresh token can become valid again until it is
+// used or expires.
 package auth
 
 import (
@@ -96,25 +81,6 @@ const (
 	// package's in-memory stores — not this TTL.
 	sessionTTL        = 90 * 24 * time.Hour
 	sessionCookieName = "omg_session"
-
-	// DefaultReplayGrace is how long, by default, a refresh token that has
-	// already been redeemed stays recognisable (Server.replayGrace). A client
-	// whose refresh response was lost (a host cold-waking, a timeout) or that
-	// raced itself retries with the token it already used; inside this window
-	// that retry is answered instead of being rejected, which would make the
-	// client treat the whole connection as dead. Past it a retry is refused,
-	// and the token is purged at the next save or prune, or on load.
-	DefaultReplayGrace = 3 * time.Minute
-
-	// MaxReplayGrace caps Config.ReplayGrace. The window is also how long a
-	// leaked, already-used refresh token keeps working, so it stays short.
-	MaxReplayGrace = 15 * time.Minute
-
-	// replayPersistEvery is the least a replay must advance a token's
-	// LastUsedAt for the replay to rewrite the token file. With a window
-	// shorter than this a replay practically never saves it, which is
-	// harmless: the drift is less than the window and the next save writes it.
-	replayPersistEvery = time.Minute
 )
 
 type Config struct {
@@ -122,28 +88,6 @@ type Config struct {
 	OwnerPassphrase   string
 	ClientsFile       string // optional; persists DCR client registrations across restarts
 	RefreshTokensFile string // optional; persists refresh tokens (AES-256-GCM encrypted) across restarts
-
-	// ReplayGrace is how long a refresh token that was already redeemed can be
-	// retried (see DefaultReplayGrace). Zero means DefaultReplayGrace, a
-	// negative value turns retries off (a redeemed token is refused at once),
-	// and anything above MaxReplayGrace is capped to it. A value typed by a
-	// user, where 0 means "off", goes through ReplayGraceFromUser instead.
-	ReplayGrace time.Duration
-}
-
-// ReplayGraceFromUser converts a retry window typed by a user, where 0 means
-// "retries off", into a Config.ReplayGrace value. It rejects negative values
-// and anything above MaxReplayGrace rather than capping them.
-func ReplayGraceFromUser(d time.Duration) (time.Duration, error) {
-	switch {
-	case d < 0:
-		return 0, fmt.Errorf("retry window %s must not be negative", d)
-	case d > MaxReplayGrace:
-		return 0, fmt.Errorf("retry window %s is above the maximum of %s", d, MaxReplayGrace)
-	case d == 0:
-		return -1, nil // Config spells "off" as a negative value
-	}
-	return d, nil
 }
 
 type client struct {
@@ -209,42 +153,28 @@ type refreshToken struct {
 	IssuedAt    time.Time
 	LastUsedAt  time.Time
 
-	// SupersededAt is when this token was redeemed and replaced by its
-	// successor; zero while it is still the client's current token. A
-	// superseded token is kept only for replayGrace (see there) and is never
-	// counted as a live credential. Absent in older token files, which decode
-	// it as zero, so every loaded token is current and no format bump is needed.
-	SupersededAt time.Time
-
-	// Nonce is random per token and feeds deriveSuccessor when this token is
-	// redeemed, so a successor cannot be computed from the raw token alone. It
-	// lives only as long as this entry. Empty on tokens from older files, which
-	// simply derive with an empty nonce.
-	Nonce string
+	// UsedAt is when this token was redeemed and replaced by its successor;
+	// zero while it is still the client's current token. A used token is never
+	// accepted again: presenting it is reuse and revokes its whole chain. It
+	// stays until ExpiresAt so that reuse is recognised, also after a restart.
+	// The JSON key is still SupersededAt, as in files written by v0.20 and
+	// v0.21, so those entries keep their meaning.
+	UsedAt time.Time `json:"SupersededAt"`
 }
 
-// superseded reports whether the token has been redeemed and replaced.
-func (rt *refreshToken) superseded() bool { return !rt.SupersededAt.IsZero() }
+// used reports whether the token has been redeemed and replaced.
+func (rt *refreshToken) used() bool { return !rt.UsedAt.IsZero() }
 
-// retired reports whether the token was superseded long enough ago that its
-// replay window is over and it should be forgotten.
-func (rt *refreshToken) retired(now time.Time, grace time.Duration) bool {
-	// With no window at all, retired at once: comparing times would depend on
-	// the clock having ticked between marking and purging.
-	return rt.superseded() && (grace <= 0 || now.After(rt.SupersededAt.Add(grace)))
-}
-
-// purgeRetiredLocked drops superseded tokens whose replay window has passed.
-// The caller must hold s.mu. It returns how many it dropped. It runs on every
-// persist (grants, refreshes and replays that save, and revokes) and from
-// PruneStale; loading the token file drops the same entries itself. It never
-// runs on read paths, so listing connections never changes state. Until the
-// next save or prune, retired entries (and their nonces) stay in memory and on
-// disk, but they are never accepted: see retired.
-func (s *Server) purgeRetiredLocked(now time.Time) int {
+// purgeExpiredLocked drops refresh tokens, used or not, whose own expiry has
+// passed. The caller must hold s.mu. It returns how many it dropped. It runs on
+// every persist and from PruneStale; loading the token file drops the same
+// entries itself. It never runs on read paths, so listing connections never
+// changes state. Until the next save or prune an expired entry stays in memory
+// and on disk, but it is never accepted.
+func (s *Server) purgeExpiredLocked(now time.Time) int {
 	n := 0
 	for hash, rt := range s.refreshTokens {
-		if rt.retired(now, s.replayGrace) {
+		if now.After(rt.ExpiresAt) {
 			delete(s.refreshTokens, hash)
 			n++
 		}
@@ -279,17 +209,6 @@ type Server struct {
 	// persistRefreshTokens without holding mu.
 	encKey  []byte
 	encSalt []byte
-
-	// successorKey keys deriveSuccessor. It is derived from encKey once in
-	// NewServer and never mutated afterward. Without an encKey (no token file,
-	// or key setup failed) it is random, which is fine: refresh tokens then
-	// die with the process anyway, so a successor never has to be re-derived
-	// after a restart. It is nil only if even that failed.
-	successorKey []byte
-
-	// replayGrace is how long a redeemed refresh token can still be retried;
-	// see DefaultReplayGrace. Set once in NewServer from Config.ReplayGrace.
-	replayGrace time.Duration
 }
 
 func NewServer(cfg Config) *Server {
@@ -307,53 +226,16 @@ func NewServer(cfg Config) *Server {
 		refreshTokens:        make(map[string]*refreshToken),
 		sessions:             make(map[string]time.Time),
 		lastSeen:             make(map[string]time.Time),
-		replayGrace:          replayGraceFor(cfg.ReplayGrace),
 	}
 	s.loadClients()
 	warned := s.loadRefreshTokens() // true if it already warned about the file
-	if s.replayGrace > 0 {
-		log.Printf("oh-my-graph/auth: refresh retry window: %s", s.replayGrace)
-	} else {
-		log.Printf("oh-my-graph/auth: refresh retry window: off (a used refresh token is refused at once)")
-	}
 	if s.refreshTokensFile != "" && len(s.clients) > 0 && len(s.refreshTokens) == 0 && !warned {
 		// The usual signature of a wiped or unreadable token file: clients are
 		// registered (their ids survive) but hold no usable refresh token, so
 		// each of them is about to fail its next refresh.
 		log.Printf("oh-my-graph/auth: WARNING: %d client registration(s) but no refresh tokens loaded (token file wiped or unreadable, every token expired, or no client ever finished authorizing): any connected client must authorize again", len(s.clients))
 	}
-	if s.encKey != nil {
-		if key, err := deriveSuccessorKey(s.encKey); err != nil {
-			log.Printf("oh-my-graph/auth: successor key unavailable, refresh retries will not be answered: %v", err)
-		} else {
-			s.successorKey = key
-		}
-	} else {
-		key := make([]byte, 32)
-		if _, err := readRandom(key); err != nil {
-			// Without a key, refreshes still work but hand out random
-			// successors, so a retried refresh cannot be answered.
-			log.Printf("oh-my-graph/auth: successor key unavailable, refresh retries will not be answered: %v", err)
-		} else {
-			s.successorKey = key
-		}
-	}
 	return s
-}
-
-// replayGraceFor turns Config.ReplayGrace into the window the server uses:
-// zero is the default, negative is no window at all, and a value above
-// MaxReplayGrace is capped.
-func replayGraceFor(configured time.Duration) time.Duration {
-	switch {
-	case configured == 0:
-		return DefaultReplayGrace
-	case configured < 0:
-		return 0
-	case configured > MaxReplayGrace:
-		return MaxReplayGrace
-	}
-	return configured
 }
 
 // loadClients best-effort restores DCR client registrations from disk so a
@@ -470,8 +352,8 @@ var refreshTokensAAD = []byte("oh-my-graph/oauth-refresh-tokens/v1")
 // all just log and leave the server with an empty refreshTokens map and a
 // freshly generated salt/key for future writes -- this is a durability
 // optimization, not a source of truth the server can't run without.
-// Already-expired entries, and superseded entries whose replay window is over,
-// are dropped on load. It reports whether it logged a WARNING about the file,
+// Already-expired entries are dropped on load; used ones are kept until they
+// expire. It reports whether it logged a WARNING about the file,
 // so NewServer does not add a second one.
 func (s *Server) loadRefreshTokens() (warned bool) {
 	if s.refreshTokensFile == "" {
@@ -532,7 +414,7 @@ func (s *Server) loadRefreshTokens() (warned bool) {
 	now := time.Now()
 	kept := make(map[string]*refreshToken, len(tokens))
 	for tok, rt := range tokens {
-		if now.After(rt.ExpiresAt) || rt.retired(now, s.replayGrace) {
+		if now.After(rt.ExpiresAt) {
 			continue
 		}
 		kept[tok] = rt
@@ -542,7 +424,7 @@ func (s *Server) loadRefreshTokens() (warned bool) {
 	return false
 }
 
-// persistRefreshTokens drops retired refresh tokens, then serializes the
+// persistRefreshTokens drops expired refresh tokens, then serializes the
 // in-memory refreshTokens map and atomically writes it to disk,
 // AES-256-GCM-encrypted under s.encKey.
 //
@@ -568,9 +450,9 @@ func (s *Server) persistRefreshTokens() error {
 // itself fails, which callers log -- and a restart can never bring back a
 // token that was already rotated away.
 func (s *Server) persistRefreshTokensLocked() error {
-	// Purge first, even with no file configured, so superseded tokens never
+	// Purge first, even with no file configured, so expired tokens never
 	// accumulate in a memory-only server.
-	s.purgeRetiredLocked(time.Now())
+	s.purgeExpiredLocked(time.Now())
 	return s.writeRefreshTokensLocked()
 }
 
@@ -691,7 +573,7 @@ func (s *Server) noteBearerUseLocked(at *accessToken, now time.Time) bearerUse {
 		return u
 	}
 	rt, found := s.refreshTokens[at.RefreshHash]
-	rotated := at.RefreshHash != "" && (!found || rt.superseded())
+	rotated := at.RefreshHash != "" && (!found || rt.used())
 	if !at.firstUseLogged {
 		at.firstUseLogged = true
 		u.first = true
@@ -708,7 +590,7 @@ func (s *Server) noteBearerUseLocked(at *accessToken, now time.Time) bearerUse {
 	u.atAge = msSince(at.IssuedAt, now)
 	u.sinceRotated = "-"
 	if rotated && found {
-		u.sinceRotated = msSince(rt.SupersededAt, now)
+		u.sinceRotated = msSince(rt.UsedAt, now)
 	}
 	return u
 }
@@ -1575,13 +1457,16 @@ type refreshLog struct {
 	start      time.Time
 	status     int
 
-	family         string // chain id of the presented token, "-" if unknown
-	successor      string // digest of the refresh token returned (or that a retry would return)
-	tokenAge       string // ms since the presented token was issued
-	sinceRotated   string // ms since the presented token was replaced, "-" if it was not
-	successorState string // new, current, redeemed, missing or -
-	at             string // digest of the access token returned
-	tokenClient    string // owner of the presented token, only for client_mismatch
+	family       string // chain id of the presented token, "-" if unknown
+	successor    string // digest of the refresh token returned
+	tokenAge     string // ms since the presented token was issued
+	sinceRotated string // ms since the presented token was replaced, "-" if it was not
+	at           string // digest of the access token returned
+	tokenClient  string // owner of the presented token, only for client_mismatch
+
+	// What a reuse_detected revoked: unused refresh tokens and live access
+	// tokens of the presented token's chain. Printed only for that outcome.
+	revokedRefresh, revokedAccess int
 }
 
 func dash(s string) string {
@@ -1602,9 +1487,12 @@ func (ev refreshLog) print(r *http.Request) {
 	if ev.tokenClient != "" {
 		extra = fmt.Sprintf(" token_client=%q", ev.tokenClient)
 	}
-	log.Printf("oh-my-graph/auth: refresh: client_id=%q outcome=%s token=%s duration=%s family=%s successor=%s token_age_ms=%s since_rotated_ms=%s successor_state=%s at=%s status=%d%s %s",
+	if ev.outcome == "reuse_detected" {
+		extra += fmt.Sprintf(" revoked_refresh=%d revoked_access=%d", ev.revokedRefresh, ev.revokedAccess)
+	}
+	log.Printf("oh-my-graph/auth: refresh: client_id=%q outcome=%s token=%s duration=%s family=%s successor=%s token_age_ms=%s since_rotated_ms=%s at=%s status=%d%s %s",
 		clip(ev.clientID), ev.outcome, tok, time.Since(ev.start).Round(time.Millisecond),
-		dash(ev.family), dash(ev.successor), dash(ev.tokenAge), dash(ev.sinceRotated), dash(ev.successorState), dash(ev.at), ev.status, extra, reqMeta(r))
+		dash(ev.family), dash(ev.successor), dash(ev.tokenAge), dash(ev.sinceRotated), dash(ev.at), ev.status, extra, reqMeta(r))
 }
 
 func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
@@ -1643,7 +1531,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		// client: its chain is what a log reader wants to follow.
 		ev.family = familyID(old.ClientID, connectedAtOf(old, s.clients[old.ClientID]))
 		ev.tokenAge = msSince(old.IssuedAt, now)
-		ev.sinceRotated = msSince(old.SupersededAt, now)
+		ev.sinceRotated = msSince(old.UsedAt, now)
 	}
 	if !ok || old.ClientID != c.ID || now.After(old.ExpiresAt) {
 		ev.outcome = "unknown_token"
@@ -1660,18 +1548,18 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// The successor is a pure function of the presented token, so redeeming it
-	// twice yields the same refresh token. Without a key (see successorKey) it
-	// stays the random one from newTokenPair.
-	if s.successorKey != nil {
-		pair.refresh = deriveSuccessor(s.successorKey, rawRefresh, old.Nonce)
-	}
-
-	if old.superseded() {
-		// A retry of a refresh that already succeeded: the client most likely
-		// never got the response, or raced itself. Answer it with the same
-		// successor instead of failing, so the connection is not written off.
-		s.replayRefreshLocked(w, c, old, pair, ev, r)
+	if old.used() {
+		// A used token is never honoured again, whatever the reason it comes
+		// back: revoke the whole chain it belongs to (see the package doc).
+		s.revokeChainLocked(c, old, &ev)
+		persistErr := s.persistRefreshTokensLocked()
+		s.mu.Unlock()
+		if persistErr != nil {
+			log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort, as for a first redemption
+		}
+		ev.outcome = "reuse_detected"
+		ev.print(r)
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid, expired, or was issued to a different client")
 		return
 	}
 
@@ -1693,9 +1581,9 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client is not registered")
 		return
 	}
-	// Rotate per OAuth 2.1 guidance for public clients, but keep the old token
-	// for replayGrace so a lost response can be retried (see replayGrace).
-	old.SupersededAt = time.Now()
+	// Rotate per OAuth 2.1 guidance for public clients. The old token stays,
+	// marked used, until its own expiry so that presenting it again is reuse.
+	old.UsedAt = time.Now()
 	persistErr := s.persistRefreshTokensLocked()
 	scope := old.Scope
 	s.mu.Unlock()
@@ -1704,102 +1592,38 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 	}
 
 	ev.outcome, ev.status = "ok", http.StatusOK
-	ev.successor, ev.successorState, ev.at = digest(pair.refresh), "new", digest(pair.access)
+	ev.successor, ev.at = digest(pair.refresh), digest(pair.access)
 	ev.print(r)
 	writeTokenResponse(w, pair, scope)
 }
 
-// replayShouldSave reports whether a replay at now, for a token last used at
-// lastUsed, is worth rewriting the token file for: only when the last-used
-// time moves by at least replayPersistEvery.
-func replayShouldSave(lastUsed, now time.Time) bool {
-	return now.Sub(lastUsed) >= replayPersistEvery
-}
-
-// replayRefreshLocked answers a refresh with an already-superseded token. The
-// caller holds s.mu, which this releases before writing. old is that token and
-// pair.refresh is its derived successor. It succeeds only if the replay window
-// is open and the successor still exists; the successor normally outlives the
-// window, so a missing or expired one (a defensive case) ends the chain. It
-// responds with a fresh access token -- access tokens are memory-only and
-// cheap -- with the same refresh token as the first time.
-// The map is unchanged apart from the successor's LastUsedAt, which is saved
-// best-effort (a failed write is logged, never returned to the client) and
-// only when it moved by replayPersistEvery or more, so a client repeating
-// retries cannot make every one of them rewrite the token file. A
-// replay is refused if the successor has itself been redeemed: the client
-// already holds a newer token, and answering would let a copied old token walk
-// the chain one hop per window. It prints ev (the caller's description of the
-// presented token, completed here with the successor and the outcome) just
-// before it writes the response, so the logged duration does not include
-// writing it (as for a first redemption).
-func (s *Server) replayRefreshLocked(w http.ResponseWriter, c *client, old *refreshToken, pair tokenPair, ev refreshLog, r *http.Request) {
-	now := time.Now()
-	// Without a successor key pair.refresh is a random token that was never
-	// stored, so there is nothing to report or look up.
-	var next *refreshToken
-	var haveNext bool
-	if s.successorKey != nil {
-		next, haveNext = s.refreshTokens[hashToken(pair.refresh)]
-		ev.successor = digest(pair.refresh)
-		switch {
-		case !haveNext || next.ClientID != c.ID:
-			ev.successorState = "missing"
-		case next.superseded():
-			ev.successorState = "redeemed"
-		case now.After(next.ExpiresAt):
-			ev.successorState = "expired"
-		default:
-			ev.successorState = "current"
+// revokeChainLocked revokes the refresh-token chain old belongs to: every
+// refresh token of the same client and connection (familyID) that has not been
+// used yet, and every access token issued from that chain. Used entries stay as
+// markers until they expire; they are already unusable. Other chains and other
+// clients are untouched, and the client registration stays. It records the
+// counts in ev. The caller must hold s.mu and persists afterwards.
+func (s *Server) revokeChainLocked(c *client, old *refreshToken, ev *refreshLog) {
+	family := familyID(c.ID, connectedAtOf(old, c))
+	for hash, rt := range s.refreshTokens {
+		if rt.ClientID != c.ID || rt.used() || familyID(rt.ClientID, connectedAtOf(rt, c)) != family {
+			continue
+		}
+		delete(s.refreshTokens, hash)
+		ev.revokedRefresh++
+	}
+	for tok, at := range s.tokens {
+		if at.ClientID == c.ID && at.Family == family {
+			delete(s.tokens, tok)
+			ev.revokedAccess++
 		}
 	}
-	reject := func(outcome string) {
-		s.mu.Unlock()
-		ev.outcome, ev.status = outcome, http.StatusBadRequest
-		ev.print(r)
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid, expired, or was issued to a different client")
-	}
-	if s.successorKey == nil {
-		reject("replay_unavailable")
-		return
-	}
-	if old.retired(now, s.replayGrace) {
-		reject("replay_window_over")
-		return
-	}
-	ok := haveNext
-	// The ClientID check is defensive: a derived successor is always minted for
-	// the predecessor's client.
-	if !ok || next.ClientID != c.ID || now.After(next.ExpiresAt) {
-		reject("replay_no_successor")
-		return
-	}
-	if next.superseded() {
-		reject("replay_chain_advanced")
-		return
-	}
-	save := replayShouldSave(next.LastUsedAt, now)
-	next.LastUsedAt = now // a replay is a use
-	s.mintAccessTokenLocked(pair.access, c.ID, old.Scope, familyID(c.ID, connectedAtOf(old, c)), hashToken(pair.refresh))
-	var persistErr error
-	if save {
-		persistErr = s.persistRefreshTokensLocked()
-	}
-	scope := old.Scope
-	s.mu.Unlock()
-	if persistErr != nil {
-		log.Printf("oh-my-graph/auth: token: %v", persistErr) // best-effort, as for a first redemption
-	}
-	ev.outcome, ev.status, ev.at = "replayed", http.StatusOK, digest(pair.access)
-	ev.print(r)
-	writeTokenResponse(w, pair, scope)
 }
 
 // tokenPair is a freshly generated access/refresh pair that has not been
 // stored yet.
 type tokenPair struct {
 	access, refresh string
-	nonce           string // stored with the refresh token; see refreshToken.Nonce
 }
 
 // newTokenPair generates the random values for a new pair. It touches no
@@ -1814,11 +1638,7 @@ func newTokenPair() (tokenPair, error) {
 	if err != nil {
 		return tokenPair{}, err
 	}
-	nonce, err := randomToken(16)
-	if err != nil {
-		return tokenPair{}, err
-	}
-	return tokenPair{access: access, refresh: refresh, nonce: nonce}, nil
+	return tokenPair{access: access, refresh: refresh}, nil
 }
 
 // mintTokenPairLocked stores pair for clientID. connectedAt is the time the
@@ -1847,7 +1667,6 @@ func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, con
 		ConnectedAt: connectedAt,
 		IssuedAt:    now,
 		LastUsedAt:  now, // the grant that minted this token is itself a use
-		Nonce:       pair.nonce,
 	}
 	return family, nil
 }
@@ -1908,9 +1727,8 @@ func writeTokenResponse(w http.ResponseWriter, pair tokenPair, scope string) {
 
 // --- helpers ---
 
-// readRandom is the entropy source for randomToken and for the random
-// successor key in NewServer. It is a variable only so tests can make it fail;
-// production never reassigns it.
+// readRandom is the entropy source for randomToken. It is a variable only so
+// tests can make it fail; production never reassigns it.
 var readRandom = rand.Read
 
 func randomToken(nBytes int) (string, error) {

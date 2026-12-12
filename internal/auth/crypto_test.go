@@ -2,7 +2,6 @@ package auth
 
 import (
 	"bytes"
-	"encoding/hex"
 	"testing"
 )
 
@@ -127,31 +126,5 @@ func TestDeriveKeyDifferentSaltsDiffer(t *testing.T) {
 	}
 	if bytes.Equal(k1, k2) {
 		t.Fatal("deriveKey: different salts produced the same key")
-	}
-}
-
-// Pinned values. A retry after an upgrade only works if the new build derives
-// the same successor as the old one did, so these must never change silently:
-// if one of them fails, the derivation changed and every client that was
-// mid-retry across the upgrade would be dropped.
-func TestDerivationIsPinned(t *testing.T) {
-	enc := make([]byte, 32)
-	for i := range enc {
-		enc[i] = byte(i)
-	}
-	key, err := deriveSuccessorKey(enc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := hex.EncodeToString(key), "ae86c8777d121285c452230715451c90363bac72645d146c8db39dc21ee0472b"; got != want {
-		t.Fatalf("deriveSuccessorKey = %s, want %s", got, want)
-	}
-	for _, c := range []struct{ nonce, want string }{
-		{"nonce-value", "WvRbdiI3WKyBsPd7ZzAxAss6FWEP4g2I_txjhhnTJY8"},
-		{"", "Q_vtqFC_fsH0FTyCPs2a11nX3o-2JEJCXygIAw3b3t0"}, // a token from before nonces existed
-	} {
-		if got := deriveSuccessor(key, "predecessor-token", c.nonce); got != c.want {
-			t.Fatalf("deriveSuccessor(nonce %q) = %s, want %s", c.nonce, got, c.want)
-		}
 	}
 }

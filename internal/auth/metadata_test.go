@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-// onlyRefreshToken returns the single current (not superseded) refresh token,
-// failing if there is not exactly one. Superseded tokens are kept briefly for
-// replay and are ignored here.
+// onlyRefreshToken returns the single current (not used) refresh token,
+// failing if there is not exactly one. Used tokens are kept until they expire
+// so their reuse is recognised, and are ignored here.
 func onlyRefreshToken(t *testing.T, srv *Server) (string, *refreshToken) {
 	t.Helper()
 	srv.mu.Lock()
@@ -22,7 +22,7 @@ func onlyRefreshToken(t *testing.T, srv *Server) (string, *refreshToken) {
 	var found *refreshToken
 	n := 0
 	for k, v := range srv.refreshTokens {
-		if v.superseded() {
+		if v.used() {
 			continue
 		}
 		n++
