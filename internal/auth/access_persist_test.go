@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +24,23 @@ func readTokenFile(t *testing.T, srv *Server) []byte {
 		t.Fatal(err)
 	}
 	return plaintext
+}
+
+// writeTokenFile replaces srv's token file with v, encrypted the same way.
+func writeTokenFile(t *testing.T, srv *Server, v any) {
+	t.Helper()
+	plaintext, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := encryptBlob(srv.encKey, refreshTokensAAD, plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := append(append([]byte(nil), srv.encSalt...), ciphertext...)
+	if err := writeFileAtomic(srv.refreshTokensFile, data); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // connectedServer returns a server with one authorized client and the config to
@@ -72,17 +91,7 @@ func TestExpiredAccessTokenDroppedOnLoad(t *testing.T) {
 			}
 		}
 	}
-	plaintext, err := json.Marshal(entries)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ciphertext, err := encryptBlob(srv.encKey, refreshTokensAAD, plaintext)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := writeFileAtomic(cfg.RefreshTokensFile, append(append([]byte(nil), srv.encSalt...), ciphertext...)); err != nil {
-		t.Fatal(err)
-	}
+	writeTokenFile(t, srv, entries)
 
 	restarted := newTestServer(t, cfg)
 	if _, ok := restarted.tokens[hashToken(access)]; ok {
@@ -136,17 +145,17 @@ func TestRevokeClientRemovesPersistedAccessTokens(t *testing.T) {
 	}
 }
 
-// A file written before access tokens were stored has plain refresh-token
-// entries.
+// A file written by v0.22.0 holds plain refresh tokens, built here without the
+// current writer. Its used entries must still count as used.
 func TestTokenFileWithoutAccessTokensLoads(t *testing.T) {
 	cfg, srv, clientID, refresh := connectedServer(t)
-	srv.mu.Lock()
-	clear(srv.tokens)
-	err := srv.persistRefreshTokensLocked()
-	srv.mu.Unlock()
-	if err != nil {
+	_, next := rotate(t, srv, clientID, refresh)
+
+	var old map[string]*refreshToken
+	if err := json.Unmarshal(readTokenFile(t, srv), &old); err != nil {
 		t.Fatal(err)
 	}
+	writeTokenFile(t, srv, old)
 	if got := string(readTokenFile(t, srv)); strings.Contains(got, "AccessTokens") {
 		t.Fatalf("unexpected access tokens in file: %s", got)
 	}
@@ -155,7 +164,47 @@ func TestTokenFileWithoutAccessTokensLoads(t *testing.T) {
 	if len(restarted.tokens) != 0 {
 		t.Fatalf("loaded %d access tokens, want 0", len(restarted.tokens))
 	}
-	rotate(t, restarted, clientID, refresh)
+	rotate(t, restarted, clientID, next)
+	status, body := refreshRequest(t, restarted, clientID, refresh)
+	wantInvalidGrant(t, status, body, "used token from an old file")
+}
+
+// A disconnect whose token file write failed, while the client file write
+// succeeded, must not bring the access tokens back.
+func TestAccessTokensOfUnregisteredClientNotLoaded(t *testing.T) {
+	cfg, srv, clientID, refresh := connectedServer(t)
+	access, _ := rotate(t, srv, clientID, refresh)
+	before, err := os.ReadFile(cfg.RefreshTokensFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.RevokeClient(clientID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.RefreshTokensFile, before, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := newTestServer(t, cfg)
+	if accessTokenWorks(restarted, access) || len(restarted.tokens) != 0 {
+		t.Fatalf("access tokens of a disconnected client were loaded: %d", len(restarted.tokens))
+	}
+}
+
+func TestStartupLogCountsAccessTokens(t *testing.T) {
+	cfg, srv, clientID, refresh := connectedServer(t)
+	rotate(t, srv, clientID, refresh)
+
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+	newTestServer(t, cfg)
+
+	want := "loaded 2 refresh token(s) from " + cfg.RefreshTokensFile + ", 2 access token(s)"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("startup log lacks %q:\n%s", want, buf.String())
+	}
 }
 
 // v0.22.0 decodes the file as plain refresh tokens. It must still read ours.
