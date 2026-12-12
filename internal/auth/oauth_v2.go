@@ -1679,11 +1679,12 @@ func (s *Server) revokeChainLocked(c *client, old *refreshToken, ev *refreshLog)
 		delete(s.refreshTokens, hash)
 		ev.revokedRefresh++
 	}
+	now := time.Now()
 	for tok, at := range s.tokens {
 		if at.ClientID == c.ID && at.Family == family {
 			// Expired ones linger in memory until a restart; they go too but
 			// are not counted.
-			if !time.Now().After(at.ExpiresAt) {
+			if !now.After(at.ExpiresAt) {
 				ev.revokedAccess++
 			}
 			delete(s.tokens, tok)

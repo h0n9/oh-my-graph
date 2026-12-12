@@ -135,6 +135,23 @@ func TestReuseRevokesPersistedAccessTokens(t *testing.T) {
 	wantInvalidGrant(t, status, body, "revoked token")
 }
 
+func TestReuseDoesNotCountExpiredAccessTokens(t *testing.T) {
+	_, srv, clientID, refresh := connectedServer(t)
+	access, _ := rotate(t, srv, clientID, refresh)
+	srv.mu.Lock()
+	srv.tokens[hashToken(access)].ExpiresAt = time.Now().Add(-time.Second)
+	srv.mu.Unlock()
+
+	buf := captureLog(t)
+	status, body := refreshRequest(t, srv, clientID, refresh)
+	wantInvalidGrant(t, status, body, "reused token")
+	// The unexpired one from the authorization code grant.
+	wantField(t, onlyLine(t, buf, "refresh: client_id"), "revoked_access", "1")
+	if len(srv.tokens) != 0 {
+		t.Fatalf("%d access tokens left, the expired one must go too", len(srv.tokens))
+	}
+}
+
 func TestRevokeClientRemovesPersistedAccessTokens(t *testing.T) {
 	cfg, srv, clientID, _ := connectedServer(t)
 	if err := srv.RevokeClient(clientID); err != nil {
