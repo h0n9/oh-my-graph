@@ -13,11 +13,11 @@
 // they hold. The latter matters because refresh tokens are single use: clients
 // whose parallel requests all got 401 at once would refresh in parallel with one
 // token, which is reuse. Each access token is stored inside the entry of the
-// refresh token it was issued with (persistedEntry). DCR client registrations are similarly
-// optionally persisted to disk (Config.ClientsFile) since clients treat
-// registration as a durable, one-time bootstrap step and have no way to
-// recover from their client_id becoming unknown -- unlike token expiry,
-// which they're built to handle gracefully.
+// refresh token it was issued with (persistedEntry). DCR client registrations
+// are similarly optionally persisted to disk (Config.ClientsFile) since clients
+// treat registration as a durable, one-time bootstrap step and have no way to
+// recover from their client_id becoming unknown -- unlike token expiry, which
+// they're built to handle gracefully.
 //
 // Because refresh tokens now survive restarts, "restart the server" is no
 // longer a way to revoke a leaked refresh token. Use RevokeClient (the
@@ -96,7 +96,7 @@ type Config struct {
 	Issuer            string // public base URL, e.g. https://oh-my-graph-h0n9.sprites.app
 	OwnerPassphrase   string
 	ClientsFile       string // optional; persists DCR client registrations across restarts
-	RefreshTokensFile string // optional; persists refresh tokens (AES-256-GCM encrypted) across restarts
+	RefreshTokensFile string // optional; persists refresh and access tokens (AES-256-GCM encrypted) across restarts
 }
 
 type client struct {
@@ -379,8 +379,9 @@ var refreshTokensAAD = []byte("oh-my-graph/oauth-refresh-tokens/v1")
 // freshly generated salt/key for future writes -- this is a durability
 // optimization, not a source of truth the server can't run without.
 // Already-expired tokens are dropped on load, as are access tokens of a client
-// that is no longer registered; used refresh tokens are kept until they expire. It reports whether it logged a WARNING about the file,
-// so NewServer does not add a second one.
+// that is no longer registered; used refresh tokens are kept until they expire.
+// It reports whether it logged a WARNING about the file, so NewServer does not
+// add a second one.
 func (s *Server) loadRefreshTokens() (warned bool) {
 	if s.refreshTokensFile == "" {
 		return false
@@ -1680,8 +1681,12 @@ func (s *Server) revokeChainLocked(c *client, old *refreshToken, ev *refreshLog)
 	}
 	for tok, at := range s.tokens {
 		if at.ClientID == c.ID && at.Family == family {
+			// Expired ones linger in memory until a restart; they go too but
+			// are not counted.
+			if !time.Now().After(at.ExpiresAt) {
+				ev.revokedAccess++
+			}
 			delete(s.tokens, tok)
-			ev.revokedAccess++
 		}
 	}
 }
