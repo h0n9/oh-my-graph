@@ -98,11 +98,13 @@ To see which AI clients are connected and cut one off, open `/agents` in the web
 
 ### Token lifetimes and dropped connections
 
-Access tokens last 1 hour. Refresh tokens last 90 days from the last refresh and are strictly single use: each refresh returns a new one and the old one is marked used. A used token is remembered until its own expiry, also across restarts, so presenting it again is always recognised. That is called reuse, and the server treats it as a possible token leak. It revokes the active refresh token(s) of the chain the token belongs to and every access token issued from that chain, saves the refresh-token change to disk, and answers `400 invalid_grant`. The client then has to authorize again. A token presented by a different client than it was issued to, or one that has already expired, is only rejected (`client_mismatch`, `expired`) and revokes nothing. Other chains and other clients keep working.
+Access tokens last 1 hour and keep working across server restarts. Refresh tokens last 90 days from the last refresh and are strictly single use: each refresh returns a new one and the old one is marked used. A used token is remembered until its own expiry, also across restarts, so presenting it again is always recognised. That is called reuse, and the server treats it as a possible token leak. It revokes the active refresh token(s) of the chain the token belongs to and every access token issued from that chain, saves the change to disk, and answers `400 invalid_grant`. The client then has to authorize again. A token presented by a different client than it was issued to, or one that has already expired, is only rejected (`client_mismatch`, `expired`) and revokes nothing. Other chains and other clients keep working.
 
 This also applies to a client that lost the response to its refresh and retries with the old token, and to two parallel refreshes with one token: the first rotates, the second counts as reuse. Clients must therefore refresh one at a time and store the new refresh token before using it again.
 
-Refresh tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`. Used tokens stay in it until they expire, one entry per refresh. Saving the file is best-effort: if a write fails, it is logged and the change (a rotation or a revocation) holds only until the next restart.
+One case remains open: if several requests hit an expired access token at the same moment, a client such as claude.ai can still send two refreshes with one token. The second is reuse, and the client has to authorize again.
+
+Refresh and access tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`. Used refresh tokens stay in it until they expire, one entry per refresh. Expired access tokens are left out when the file is saved or loaded. Removing the file or changing the passphrase, then restarting, invalidates both. Saving the file is best-effort: if a write fails, it is logged and the change (a rotation or a revocation) holds only until the next restart. After such a restart, the access tokens of a revoked chain can work again until they expire.
 
 If a client still reports that its connection was invalidated, look at the server log. Each refresh logs a `refresh:` line:
 
@@ -122,6 +124,8 @@ Every other auth line that involves a caller (`register:`, `token authorization_
 
 The log also shows how access tokens are used on `/mcp`, once per token:
 
+The server does not save which of these lines it has printed, so a restart can print them once more for the same token.
+
 - `bearer: first_use` is the first request with an access token, with its `family`, the `refresh` token issued with it (a digest) and `at_age_ms`, how old the access token was.
 - `bearer: used_after_rotation` is the first request with an access token after the refresh token issued with it was replaced or forgotten (`since_rotated_ms` says how long ago, or `-` if the server no longer has that token). It does not by itself mean a second party holds an old copy: a single client can also trigger it, for example when a request that was already in flight uses the old access token while the client refreshes, or when it lost the response to its last refresh and keeps using the old access token until it expires. Neither this line nor `first_use` tells those cases apart from a second holder. Compare the `ua` and `xff` of the lines for one `family`, and look at whether the replaced token is presented again after its successor was used.
 - `bearer: rejected` also carries `at`, `family` and `expired_ago_ms` when the token is known but expired.
@@ -129,16 +133,16 @@ The log also shows how access tokens are used on `/mcp`, once per token:
 What each `outcome` means:
 
 - `ok` is healthy. A large `duration` points at a slow disk or lock contention, for example right after the host wakes.
-- `reuse_detected` means a refresh token that was already used was presented again. The chain was revoked: `revoked_refresh` says how many active refresh tokens went (normally 1, the latest one; 0 if the chain was already revoked) and `revoked_access` how many live access tokens. Access tokens are kept only in memory, so ones issued before a restart are already gone and are not counted. `since_rotated_ms` says how long ago the token was used. A few seconds usually means the client lost the response or refreshed twice in parallel; a long time suggests that another party holds a copy. Compare `ua` and `xff` with the earlier lines of the same `family`. The client has to authorize again.
+- `reuse_detected` means a refresh token that was already used was presented again. The chain was revoked: `revoked_refresh` says how many active refresh tokens went (normally 1, the latest one; 0 if the chain was already revoked) and `revoked_access` how many live access tokens. Access tokens survive a restart, so ones issued before it are revoked and counted too. `since_rotated_ms` says how long ago the token was used. A few seconds usually means the client lost the response or refreshed twice in parallel; a long time suggests that another party holds a copy. Compare `ua` and `xff` with the earlier lines of the same `family`. The client has to authorize again.
 - `unknown_token` means the client presented a token the server does not have. This happens after the token file was removed or the passphrase changed, after a chain was revoked and the client presents its newest token (for example on its next attempt after a `reuse_detected`), after the token expired and was purged, or when its agent was revoked while the request was in flight.
 - `expired` means the server still has the token but it has passed its 90 days. Nothing is revoked.
 - `internal_error` means the server could not generate random bytes. `client_gone` should not happen; report it if you see it. Both fail the request and change nothing.
 - `client_mismatch` means the token was issued to a different client.
 - `client_auth_failed` means the client is unknown, was revoked or pruned, sent a wrong secret or none, or sent no client ID.
 
-At startup the server warns if it finds registered clients but no refresh tokens, or cannot decrypt the token file. Every connected client must then authorize again.
+At startup the server logs how many refresh and access tokens it loaded. It warns if it finds registered clients but no refresh tokens, or cannot decrypt the token file. Every connected client must then authorize again.
 
-Rolling back to v0.20 or v0.21 is safe: they read used tokens as superseded and honour them only for their retry window. Rolling back to a build older than v0.20.0 is also safe, but each client's previously used refresh token can become valid again until it is used or expires.
+Rolling back to v0.22.0 is safe: it ignores the stored access tokens, so clients refresh once, and drops them on its next save. Rolling back to v0.20 or v0.21 is safe too: they read used tokens as superseded and honour them only for their retry window. Rolling back to a build older than v0.20.0 is also safe, but each client's previously used refresh token can become valid again until it is used or expires.
 
 Use a reverse proxy to terminate HTTPS and limit inbound access with firewall rules where possible. See [Deploy on Sprites](#deploy-on-sprites) for a worked example.
 

@@ -5,14 +5,15 @@
 // DCR registration is unauthenticated by spec, so the passphrase (not
 // registration) is the real access control.
 //
-// Authorization codes and access tokens are in-memory only and do not
-// survive a restart -- by design, since they're short-lived (60s and 1h
-// respectively) and cheap to reissue. Refresh tokens are longer-lived (90d)
-// and are optionally persisted to disk, AES-256-GCM-encrypted under a key
-// derived from Config.OwnerPassphrase (Config.RefreshTokensFile), so a
-// restarted process can silently reissue an access token via the
-// refresh_token grant instead of forcing every connected client through
-// interactive re-authentication. DCR client registrations are similarly
+// Authorization codes are in-memory only and do not survive a restart. Refresh
+// tokens (90d) and access tokens (1h) are optionally persisted to disk,
+// AES-256-GCM-encrypted under a key derived from Config.OwnerPassphrase
+// (Config.RefreshTokensFile), so a restarted process neither forces connected
+// clients through interactive re-authentication nor rejects the access tokens
+// they hold. The latter matters because refresh tokens are single use: clients
+// whose parallel requests all got 401 at once would refresh in parallel with one
+// token, which is reuse. Each access token is stored inside the entry of the
+// refresh token it was issued with (persistedEntry). DCR client registrations are similarly
 // optionally persisted to disk (Config.ClientsFile) since clients treat
 // registration as a durable, one-time bootstrap step and have no way to
 // recover from their client_id becoming unknown -- unlike token expiry,
@@ -24,8 +25,8 @@
 // Config.RefreshTokensFile or rotate Config.OwnerPassphrase to force every
 // client to re-authenticate at once.
 //
-// Refresh tokens are keyed by their SHA-256 hash, not their raw value, in
-// both the in-memory map and the persisted file -- defense in depth so a
+// Refresh and access tokens are keyed by their SHA-256 hash, not their raw
+// value, in both the in-memory maps and the persisted file -- defense in depth so a
 // leaked file or memory-only leak (core dump, swap, host-level inspection)
 // yields hashes, not directly usable credentials. See hashToken's doc
 // comment for why no salt/HMAC is needed here.
@@ -46,13 +47,15 @@
 //
 // Saving the token file is best-effort, as everywhere in this package: if a
 // write fails, the rotation or revocation still holds in memory but is lost on
-// restart, and the old token (or the revoked one) is on disk again.
+// restart, and the old token (or the revoked one, with its access tokens) is on
+// disk again.
 //
 // A build before v0.20.0 reads used entries as current ones; v0.20 and v0.21
 // read them as superseded (they are stored under the SupersededAt key, see
 // refreshToken.UsedAt) and honour them only for their retry window. With a
 // pre-v0.20.0 build, a client's most recently used refresh token can become
-// valid again until it is used or expires.
+// valid again until it is used or expires. v0.22.0 and earlier ignore the stored
+// access tokens and drop them on their next save.
 package auth
 
 import (
@@ -129,11 +132,10 @@ type accessToken struct {
 	Scope     string
 	ExpiresAt time.Time
 
-	// Where the token came from, for log lines only. Access tokens are never
-	// persisted, so these live in memory and change no file format. Family is
-	// the chain id (familyID) and RefreshHash the full SHA-256 of the refresh
-	// token issued with it; RefreshHash is never logged, only digestOfHash of
-	// it. The two flags make the first-use lines print once per token.
+	// Where the token came from. Family is the chain id (familyID), used to
+	// revoke the chain, and RefreshHash the full SHA-256 of the refresh token
+	// issued with it; RefreshHash is never logged, only digestOfHash of it. The
+	// two flags make the first-use lines print once per token per process.
 	Family              string
 	RefreshHash         string
 	IssuedAt            time.Time
@@ -168,6 +170,24 @@ type refreshToken struct {
 	UsedAt time.Time `json:"SupersededAt"`
 }
 
+// persistedAccess is an access token as stored in the token file. Its client and
+// refresh token are those of the entry that holds it.
+type persistedAccess struct {
+	Hash      string
+	Scope     string
+	Family    string
+	IssuedAt  time.Time
+	ExpiresAt time.Time
+}
+
+// persistedEntry is one value of the token file: a refresh token and the access
+// tokens issued with it. Nesting them, rather than changing the file's shape,
+// keeps the file readable by older builds, which ignore the extra field.
+type persistedEntry struct {
+	refreshToken
+	AccessTokens []persistedAccess `json:",omitempty"`
+}
+
 // used reports whether the token has been redeemed and replaced.
 func (rt *refreshToken) used() bool { return !rt.UsedAt.IsZero() }
 
@@ -200,7 +220,7 @@ type Server struct {
 	mu            sync.Mutex
 	clients       map[string]*client
 	codes         map[string]*authCode
-	tokens        map[string]*accessToken
+	tokens        map[string]*accessToken // keyed by hashToken, like refreshTokens
 	refreshTokens map[string]*refreshToken
 	sessions      map[string]time.Time // session ID -> expiry
 
@@ -350,7 +370,7 @@ var errNoEncryptionKey = errors.New("persistRefreshTokens: no encryption key ava
 // other corruption).
 var refreshTokensAAD = []byte("oh-my-graph/oauth-refresh-tokens/v1")
 
-// loadRefreshTokens best-effort restores persisted refresh tokens and
+// loadRefreshTokens best-effort restores persisted refresh and access tokens and
 // establishes s.encKey/s.encSalt for this process's lifetime -- derived
 // once here (expensive, by design) and reused by every later
 // persistRefreshTokens call rather than re-derived per write. A missing
@@ -358,8 +378,8 @@ var refreshTokensAAD = []byte("oh-my-graph/oauth-refresh-tokens/v1")
 // all just log and leave the server with an empty refreshTokens map and a
 // freshly generated salt/key for future writes -- this is a durability
 // optimization, not a source of truth the server can't run without.
-// Already-expired entries are dropped on load; used ones are kept until they
-// expire. It reports whether it logged a WARNING about the file,
+// Already-expired tokens are dropped on load, as are access tokens of a client
+// that is no longer registered; used refresh tokens are kept until they expire. It reports whether it logged a WARNING about the file,
 // so NewServer does not add a second one.
 func (s *Server) loadRefreshTokens() (warned bool) {
 	if s.refreshTokensFile == "" {
@@ -411,7 +431,7 @@ func (s *Server) loadRefreshTokens() (warned bool) {
 		return
 	}
 
-	var tokens map[string]*refreshToken
+	var tokens map[string]persistedEntry
 	if err := json.Unmarshal(plaintext, &tokens); err != nil {
 		log.Printf("oh-my-graph/auth: loadRefreshTokens: parse: %v", err)
 		return
@@ -419,19 +439,38 @@ func (s *Server) loadRefreshTokens() (warned bool) {
 
 	now := time.Now()
 	kept := make(map[string]*refreshToken, len(tokens))
-	for tok, rt := range tokens {
+	access := make(map[string]*accessToken)
+	for hash, e := range tokens {
+		rt := &e.refreshToken
 		if now.After(rt.ExpiresAt) {
 			continue
 		}
-		kept[tok] = rt
+		kept[hash] = rt
+		if _, ok := s.clients[rt.ClientID]; !ok {
+			continue
+		}
+		for _, at := range e.AccessTokens {
+			if now.After(at.ExpiresAt) {
+				continue
+			}
+			access[at.Hash] = &accessToken{
+				ClientID:    rt.ClientID,
+				Scope:       at.Scope,
+				ExpiresAt:   at.ExpiresAt,
+				Family:      at.Family,
+				RefreshHash: hash,
+				IssuedAt:    at.IssuedAt,
+			}
+		}
 	}
 	s.refreshTokens = kept
-	log.Printf("oh-my-graph/auth: loaded %d refresh token(s) from %s", len(kept), s.refreshTokensFile)
+	s.tokens = access
+	log.Printf("oh-my-graph/auth: loaded %d refresh token(s) from %s, %d access token(s)", len(kept), s.refreshTokensFile, len(access))
 	return false
 }
 
 // persistRefreshTokens drops expired refresh tokens, then serializes the
-// in-memory refreshTokens map and atomically writes it to disk,
+// in-memory tokens and atomically writes them to disk,
 // AES-256-GCM-encrypted under s.encKey.
 //
 // Like persistClients, this holds s.mu for the *entire* marshal+encrypt+
@@ -462,8 +501,8 @@ func (s *Server) persistRefreshTokensLocked() error {
 	return s.writeRefreshTokensLocked()
 }
 
-// writeRefreshTokensLocked encrypts and writes the current refreshTokens map
-// without purging. The caller must hold s.mu.
+// writeRefreshTokensLocked encrypts and writes the current refresh tokens and
+// unexpired access tokens without purging. The caller must hold s.mu.
 func (s *Server) writeRefreshTokensLocked() error {
 	if s.refreshTokensFile == "" {
 		return nil
@@ -477,7 +516,27 @@ func (s *Server) writeRefreshTokensLocked() error {
 		return errNoEncryptionKey
 	}
 
-	plaintext, err := json.Marshal(s.refreshTokens)
+	entries := make(map[string]persistedEntry, len(s.refreshTokens))
+	for hash, rt := range s.refreshTokens {
+		entries[hash] = persistedEntry{refreshToken: *rt}
+	}
+	now := time.Now()
+	for hash, at := range s.tokens {
+		e, ok := entries[at.RefreshHash]
+		if !ok || now.After(at.ExpiresAt) {
+			continue
+		}
+		e.AccessTokens = append(e.AccessTokens, persistedAccess{
+			Hash:      hash,
+			Scope:     at.Scope,
+			Family:    at.Family,
+			IssuedAt:  at.IssuedAt,
+			ExpiresAt: at.ExpiresAt,
+		})
+		entries[at.RefreshHash] = e
+	}
+
+	plaintext, err := json.Marshal(entries)
 	if err != nil {
 		return fmt.Errorf("persistRefreshTokens: marshal: %w", err)
 	}
@@ -521,7 +580,7 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 		tok := strings.TrimPrefix(authz, prefix)
 		now := time.Now()
 		s.mu.Lock()
-		at, ok := s.tokens[tok]
+		at, ok := s.tokens[hashToken(tok)]
 		expired := ok && now.After(at.ExpiresAt)
 		// What to log once s.mu is released. Everything is read here, under the
 		// lock, so the log lines never touch shared state.
@@ -1678,12 +1737,12 @@ func (s *Server) mintTokenPairLocked(pair tokenPair, clientID, scope string, con
 	return family, nil
 }
 
-// mintAccessTokenLocked stores a new access token. family and refreshHash
-// record which refresh-token chain and token it was issued with (log fields
-// only). The caller must hold s.mu.
+// mintAccessTokenLocked stores a new access token, hashed. family and
+// refreshHash record which refresh-token chain and token it was issued with.
+// The caller must hold s.mu.
 func (s *Server) mintAccessTokenLocked(access, clientID, scope, family, refreshHash string) {
 	now := time.Now()
-	s.tokens[access] = &accessToken{
+	s.tokens[hashToken(access)] = &accessToken{
 		ClientID:    clientID,
 		Scope:       scope,
 		ExpiresAt:   now.Add(accessTokenTTL),
