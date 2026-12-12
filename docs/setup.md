@@ -102,7 +102,7 @@ Access tokens last 1 hour and keep working across server restarts. Refresh token
 
 This also applies to a client that lost the response to its refresh and retries with the old token, and to two parallel refreshes with one token: the first rotates, the second counts as reuse. Clients must therefore refresh one at a time and store the new refresh token before using it again.
 
-One case remains open: if several requests hit an expired access token at the same moment, a client such as claude.ai can still send two refreshes with one token. The second is reuse, and the client has to authorize again.
+One case remains open: if several requests hit an expired access token at the same moment, a client such as claude.ai can still send two refreshes with one token. The second is reuse, and the client has to authorize again. The same can happen once on the restart that upgrades from v0.22.0 or earlier, because those versions never saved access tokens.
 
 Refresh and access tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`. Used refresh tokens stay in it until they expire, one entry per refresh. Expired access tokens are left out when the file is saved or loaded. Removing the file or changing the passphrase, then restarting, invalidates both. Saving the file is best-effort: if a write fails, it is logged and the change (a rotation or a revocation) holds only until the next restart. After such a restart, the access tokens of a revoked chain can work again until they expire.
 
@@ -124,11 +124,11 @@ Every other auth line that involves a caller (`register:`, `token authorization_
 
 The log also shows how access tokens are used on `/mcp`, once per token:
 
-The server does not save which of these lines it has printed, so a restart can print them once more for the same token.
-
 - `bearer: first_use` is the first request with an access token, with its `family`, the `refresh` token issued with it (a digest) and `at_age_ms`, how old the access token was.
 - `bearer: used_after_rotation` is the first request with an access token after the refresh token issued with it was replaced or forgotten (`since_rotated_ms` says how long ago, or `-` if the server no longer has that token). It does not by itself mean a second party holds an old copy: a single client can also trigger it, for example when a request that was already in flight uses the old access token while the client refreshes, or when it lost the response to its last refresh and keeps using the old access token until it expires. Neither this line nor `first_use` tells those cases apart from a second holder. Compare the `ua` and `xff` of the lines for one `family`, and look at whether the replaced token is presented again after its successor was used.
 - `bearer: rejected` also carries `at`, `family` and `expired_ago_ms` when the token is known but expired.
+
+The server does not save which of these lines it has printed, so a restart can print them once more for the same token.
 
 What each `outcome` means:
 
@@ -142,7 +142,7 @@ What each `outcome` means:
 
 At startup the server logs how many refresh and access tokens it loaded. It warns if it finds registered clients but no refresh tokens, or cannot decrypt the token file. Every connected client must then authorize again.
 
-Rolling back to v0.22.0 is safe: it ignores the stored access tokens, so clients refresh once, and drops them on its next save. Rolling back to v0.20 or v0.21 is safe too: they read used tokens as superseded and honour them only for their retry window. Rolling back to a build older than v0.20.0 is also safe, but each client's previously used refresh token can become valid again until it is used or expires.
+Rolling back to v0.22.0 cannot revive a revoked token: it ignores the stored access tokens and drops them on its next save. Because it rejects them, a client that refreshes in parallel, such as claude.ai, may have to authorize again after that restart. Rolling back to v0.20 or v0.21 is safe too: they read used tokens as superseded and honour them only for their retry window. Rolling back to a build older than v0.20.0 is also safe, but each client's previously used refresh token can become valid again until it is used or expires.
 
 Use a reverse proxy to terminate HTTPS and limit inbound access with firewall rules where possible. See [Deploy on Sprites](#deploy-on-sprites) for a worked example.
 
