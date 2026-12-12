@@ -1556,7 +1556,7 @@ func (s *Server) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request)
 
 	if old.used() {
 		// A used token is never honoured again, whatever the reason it comes
-		// back: revoke its chain: active refresh tokens and access tokens (see the package doc).
+		// back: revoke the chain's active refresh tokens and access tokens (see the package doc).
 		s.revokeChainLocked(c, old, &ev)
 		persistErr := s.persistRefreshTokensLocked()
 		s.mu.Unlock()

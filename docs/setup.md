@@ -129,7 +129,7 @@ The log also shows how access tokens are used on `/mcp`, once per token:
 What each `outcome` means:
 
 - `ok` is healthy. A large `duration` points at a slow disk or lock contention, for example right after the host wakes.
-- `reuse_detected` means a refresh token that was already used was presented again. The chain was revoked: `revoked_refresh` says how many active refresh tokens went (normally 1, the latest one; 0 if the chain was already revoked) and `revoked_access` how many live access tokens (these are only in memory, so after a restart it is 0). `since_rotated_ms` says how long ago the token was used. A few seconds usually means the client lost the response or refreshed twice in parallel; a long time suggests that another party holds a copy. Compare `ua` and `xff` with the earlier lines of the same `family`. The client has to authorize again.
+- `reuse_detected` means a refresh token that was already used was presented again. The chain was revoked: `revoked_refresh` says how many active refresh tokens went (normally 1, the latest one; 0 if the chain was already revoked) and `revoked_access` how many live access tokens. Access tokens are kept only in memory, so ones issued before a restart are already gone and are not counted. `since_rotated_ms` says how long ago the token was used. A few seconds usually means the client lost the response or refreshed twice in parallel; a long time suggests that another party holds a copy. Compare `ua` and `xff` with the earlier lines of the same `family`. The client has to authorize again.
 - `unknown_token` means the client presented a token the server does not have. This happens after the token file was removed or the passphrase changed, after a chain was revoked and the client presents its newest token (for example on its next attempt after a `reuse_detected`), after the token expired and was purged, or when its agent was revoked while the request was in flight.
 - `expired` means the server still has the token but it has passed its 90 days. Nothing is revoked.
 - `internal_error` means the server could not generate random bytes. `client_gone` should not happen; report it if you see it. Both fail the request and change nothing.
@@ -138,7 +138,7 @@ What each `outcome` means:
 
 At startup the server warns if it finds registered clients but no refresh tokens, or cannot decrypt the token file. Every connected client must then authorize again.
 
-Rolling back to a build older than v0.20.0 is safe, but each client's previously used refresh token can become valid again until it is used or expires.
+Rolling back to v0.20 or v0.21 is safe: they read used tokens as superseded and honour them only for their retry window. Rolling back to a build older than v0.20.0 is also safe, but each client's previously used refresh token can become valid again until it is used or expires.
 
 Use a reverse proxy to terminate HTTPS and limit inbound access with firewall rules where possible. See [Deploy on Sprites](#deploy-on-sprites) for a worked example.
 

@@ -280,8 +280,8 @@ func TestReuseRevokesLegacyChainsTogether(t *testing.T) {
 	for _, raw := range []string{a0, a1, b0, b1} {
 		srv.refreshTokens[hashToken(raw)].ConnectedAt = time.Time{}
 	}
-	// Their access tokens were minted with the real family; as after a restart
-	// from such a file, they carry the fallback one instead.
+	// Their access tokens were minted with the real family. Give them the
+	// fallback one, as a refresh of a legacy token mints them.
 	legacy := familyID(owner, srv.clients[owner].CreatedAt)
 	for _, at := range srv.tokens {
 		for _, raw := range []string{a0, a1, b0, b1} {
@@ -326,4 +326,45 @@ func TestReuseWithFailingPersistStillRevokes(t *testing.T) {
 	}
 	status, body = refreshRequest(t, srv, owner, r1)
 	wantInvalidGrant(t, status, body, "the revoked token after a failed save")
+}
+
+// Reuse of a token of an older chain leaves a newer chain of the same client
+// (with its own ConnectedAt) alone, access tokens included.
+func TestReuseOfOlderChainLeavesNewerChainOfSameClient(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, old0 := connectedClient(t, srv, ts)
+	_, old1 := rotate(t, srv, owner, old0)
+	redirectURI := srv.clients[owner].RedirectURIs[0]
+	_, new0 := authorizeAndExchange(t, noRedirectClient(), ts.URL, owner, redirectURI, "pw")
+	newAccess, newRefresh := rotate(t, srv, owner, new0)
+
+	status, body := refreshRequest(t, srv, owner, old0)
+	wantInvalidGrant(t, status, body, "reuse of the older chain")
+	if status, body := refreshRequest(t, srv, owner, old1); status != http.StatusBadRequest {
+		t.Fatalf("older chain's token survived: %d %v", status, body)
+	}
+	if !accessTokenWorks(srv, newAccess) {
+		t.Fatal("the newer chain lost its access token")
+	}
+	if _, next := rotate(t, srv, owner, newRefresh); next == "" {
+		t.Fatal("the newer chain cannot refresh")
+	}
+}
+
+// With no token file the server keeps everything in memory; reuse is detected
+// and revoked all the same.
+func TestReuseWithoutTokenFile(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	cfg.RefreshTokensFile = ""
+	srv, ts := newTestHTTPServerWithConfig(t, cfg)
+	owner, r0 := connectedClient(t, srv, ts)
+	a1, r1 := rotate(t, srv, owner, r0)
+
+	status, body := refreshRequest(t, srv, owner, r0)
+	wantInvalidGrant(t, status, body, "reuse without a token file")
+	if accessTokenWorks(srv, a1) {
+		t.Fatal("access token of the revoked chain still works")
+	}
+	status, body = refreshRequest(t, srv, owner, r1)
+	wantInvalidGrant(t, status, body, "the revoked successor")
 }
