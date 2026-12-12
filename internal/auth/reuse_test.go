@@ -3,6 +3,7 @@ package auth
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -122,8 +123,12 @@ func TestUsedTokenFromWrongClientRevokesNothing(t *testing.T) {
 	intruder, _ := registerClient(t, ts.URL)
 	a1, r1 := rotate(t, srv, owner, r0)
 
+	buf := captureLog(t)
 	status, body := refreshRequest(t, srv, intruder, r0)
 	wantInvalidGrant(t, status, body, "wrong client")
+	l := onlyLine(t, buf, "refresh: client_id")
+	wantField(t, l, "outcome", "client_mismatch")
+	wantField(t, l, "token_client", owner)
 	if !accessTokenWorks(srv, a1) {
 		t.Fatal("a wrong-client request revoked the owner's access token")
 	}
@@ -136,7 +141,7 @@ func TestUsedTokenFromWrongClientRevokesNothing(t *testing.T) {
 func TestExpiredUsedTokenRevokesNothing(t *testing.T) {
 	srv, ts := newTestHTTPServer(t, "pw")
 	owner, r0 := connectedClient(t, srv, ts)
-	a1, _ := rotate(t, srv, owner, r0)
+	a1, r1 := rotate(t, srv, owner, r0)
 	setExpiry(srv, hashToken(r0), time.Now().Add(-time.Minute))
 
 	buf := captureLog(t)
@@ -145,6 +150,9 @@ func TestExpiredUsedTokenRevokesNothing(t *testing.T) {
 	wantField(t, onlyLine(t, buf, "refresh: client_id"), "outcome", "expired")
 	if !accessTokenWorks(srv, a1) {
 		t.Fatal("an expired token's refusal revoked a live access token")
+	}
+	if _, next := rotate(t, srv, owner, r1); next == "" {
+		t.Fatal("an expired token's refusal revoked the chain's active refresh token")
 	}
 }
 
@@ -159,6 +167,7 @@ func TestParallelRefreshFirstWinsRestAreReuse(t *testing.T) {
 	var mu sync.Mutex
 	var winners []string
 	failures := 0
+	buf := captureLog(t)
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
@@ -178,6 +187,17 @@ func TestParallelRefreshFirstWinsRestAreReuse(t *testing.T) {
 	wg.Wait()
 	if len(winners) != 1 || failures != n-1 {
 		t.Fatalf("winners=%d failures=%d, want 1 and %d", len(winners), failures, n-1)
+	}
+	// The first reuse revoked the winner's token; the later ones found nothing.
+	revoked := map[string]int{}
+	for _, l := range parseLog(buf.String(), "outcome=reuse_detected") {
+		revoked[l["revoked_refresh"]]++
+	}
+	if revoked["1"] != 1 || revoked["0"] != n-2 {
+		t.Fatalf("revoked_refresh counts = %v, want one 1 and %d zeros", revoked, n-2)
+	}
+	if got := refreshTokenCount(srv); got != 1 {
+		t.Fatalf("refresh token count = %d, want 1 (the used marker)", got)
 	}
 	status, body := refreshRequest(t, srv, owner, winners[0])
 	wantInvalidGrant(t, status, body, "the winner's token after the others were reuse")
@@ -236,4 +256,58 @@ func TestUsedAtKeepsLegacyJSONKey(t *testing.T) {
 	if !rt.used() || !rt.UsedAt.Equal(now) {
 		t.Fatalf("legacy entry not read as used: %+v", rt)
 	}
+}
+
+// Chains from before ConnectedAt was recorded all fall back to the client's
+// registration time, so they share one family: reuse of one revokes the
+// client's other such chains, and a chain with a real ConnectedAt is untouched.
+func TestReuseRevokesLegacyChainsTogether(t *testing.T) {
+	srv, ts := newTestHTTPServer(t, "pw")
+	owner, a0 := connectedClient(t, srv, ts)
+	redirectURI := srv.clients[owner].RedirectURIs[0]
+	_, b0 := authorizeAndExchange(t, noRedirectClient(), ts.URL, owner, redirectURI, "pw")
+	_, c0 := authorizeAndExchange(t, noRedirectClient(), ts.URL, owner, redirectURI, "pw")
+
+	_, a1 := rotate(t, srv, owner, a0)
+	_, b1 := rotate(t, srv, owner, b0)
+	_, c1 := rotate(t, srv, owner, c0)
+	// a and b are legacy chains (no ConnectedAt, as in an old token file); c is not.
+	srv.mu.Lock()
+	for _, raw := range []string{a0, a1, b0, b1} {
+		srv.refreshTokens[hashToken(raw)].ConnectedAt = time.Time{}
+	}
+	srv.mu.Unlock()
+
+	buf := captureLog(t)
+	status, body := refreshRequest(t, srv, owner, a0)
+	wantInvalidGrant(t, status, body, "reuse of a legacy chain")
+	wantField(t, onlyLine(t, buf, "refresh: client_id"), "revoked_refresh", "2")
+
+	if status, body := refreshRequest(t, srv, owner, b1); status != http.StatusBadRequest {
+		t.Fatalf("the client's other legacy chain survived: %d %v", status, body)
+	}
+	if _, next := rotate(t, srv, owner, c1); next == "" {
+		t.Fatal("a chain with its own ConnectedAt was revoked")
+	}
+}
+
+// If saving the token file fails, reuse is still refused with invalid_grant and
+// the revocation still holds in memory (it is only lost on restart).
+func TestReuseWithFailingPersistStillRevokes(t *testing.T) {
+	cfg := testConfig(t.TempDir(), "pw")
+	srv, ts := newTestHTTPServerWithConfig(t, cfg)
+	owner, r0 := connectedClient(t, srv, ts)
+	_, r1 := rotate(t, srv, owner, r0)
+
+	srv.mu.Lock()
+	srv.encKey = nil // makes every token save fail with errNoEncryptionKey
+	srv.mu.Unlock()
+	buf := captureLog(t)
+	status, body := refreshRequest(t, srv, owner, r0)
+	wantInvalidGrant(t, status, body, "reuse with a failing save")
+	if !strings.Contains(buf.String(), errNoEncryptionKey.Error()) {
+		t.Fatalf("save failure not logged: %q", buf.String())
+	}
+	status, body = refreshRequest(t, srv, owner, r1)
+	wantInvalidGrant(t, status, body, "the revoked token after a failed save")
 }

@@ -195,9 +195,9 @@ func (s *Server) RevokeClient(id string) error {
 // or refresh token, no pending authorization code, and neither registered nor
 // last seen at /authorize within pruneGrace (so a client mid-authorization is
 // never removed). It returns how many were removed. If any were removed it
-// persists both files and returns any error; if it only dropped expired
-// refresh tokens, it saves just the token file,
-// logging rather than returning a failure.
+// persists both files and returns any error. If it only dropped expired
+// refresh tokens, it saves just the token file, logging rather than returning
+// a failure.
 func (s *Server) PruneStale() (int, error) {
 	now := time.Now()
 
@@ -210,8 +210,8 @@ func (s *Server) PruneStale() (int, error) {
 		}
 	}
 	for _, rt := range s.refreshTokens {
-		// Used tokens count too: their successor is live anyway, so this at
-		// most delays a prune.
+		// Used tokens count too: their successor is live anyway, and a used
+		// token never outlives it, so this at most delays a prune.
 		if !now.After(rt.ExpiresAt) {
 			live[rt.ClientID] = true
 		}

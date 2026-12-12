@@ -38,15 +38,20 @@
 // which. It treats both the same way (OAuth 2.1, section 4.3.1) and revokes the
 // active refresh token(s) of the chain the token belongs to, persists that, and
 // answers invalid_grant. Access tokens are not revoked; they expire within an
-// hour. The client must authorize again. Other chains, and other clients, are untouched. Parallel
-// refreshes with one token are therefore not supported: the first rotates, the
-// second is reuse. Every refresh logs its outcome (logRefresh), which is how to
-// tell these cases apart.
+// hour. The client must authorize again. Other chains, and other clients, are
+// untouched. Parallel refreshes with one token are therefore not supported: the
+// first rotates, the second is reuse. Every refresh logs its outcome
+// (refreshLog), which is how to tell these cases apart.
 //
-// Downgrading to a build before v0.20.0 reads used entries as current ones
-// (they are stored under the SupersededAt key, see refreshToken.UsedAt), so a
-// client's most recently used refresh token can become valid again until it is
-// used or expires.
+// Saving the token file is best-effort, as everywhere in this package: if a
+// write fails, the rotation or revocation still holds in memory but is lost on
+// restart, and the old token (or the revoked one) is on disk again.
+//
+// A build before v0.20.0 reads used entries as current ones; v0.20 and v0.21
+// read them as superseded (they are stored under the SupersededAt key, see
+// refreshToken.UsedAt) and honour them only for their retry window. With a
+// pre-v0.20.0 build, a client's most recently used refresh token can become
+// valid again until it is used or expires.
 package auth
 
 import (
@@ -1445,8 +1450,8 @@ func (s *Server) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Req
 // knows while it holds s.mu and prints after releasing it. A field left empty
 // is logged as "-".
 //
-// Only short digests of tokens are logged (enough to correlate a retry with
-// its first attempt, and to chain each request's successor to the next
+// Only short digests of tokens are logged (enough to correlate a reuse with
+// the original redemption, and to chain each request's successor to the next
 // request's token), never the tokens. duration includes lock wait and the
 // write to disk, so a large value points at a slow disk or lock contention,
 // for example right after the host wakes.

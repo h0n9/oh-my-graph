@@ -102,7 +102,7 @@ Access tokens last 1 hour. Refresh tokens last 90 days from the last refresh and
 
 This also applies to a client that lost the response to its refresh and retries with the old token, and to two parallel refreshes with one token: the first rotates, the second counts as reuse. Clients must therefore refresh one at a time and store the new refresh token before using it again.
 
-Refresh tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`. Used tokens stay in it until they expire, one entry per refresh.
+Refresh tokens are stored hashed in `oauth-refresh-tokens.enc` in the data directory, encrypted with a key derived from `OMG_OWNER_PASSPHRASE`. Used tokens stay in it until they expire, one entry per refresh. Saving the file is best-effort: if a write fails, it is logged and the change (a rotation or a revocation) holds only until the next restart.
 
 If a client still reports that its connection was invalidated, look at the server log. Each refresh logs a `refresh:` line:
 
@@ -112,7 +112,7 @@ refresh: client_id="…" outcome=ok token=a1b2c3d4 duration=9ms family=0f1e2d3c 
 
 The first four fields are the original ones (`token` is a short digest of the presented token, or `none` if the request had no refresh token). The rest are appended after them:
 
-- `family` names the chain of refresh tokens a client has been through, so you can tell connections apart. It is `-` when the token is unknown. A client that authorizes again starts a new chain. Tokens issued before the server recorded when a client was first authorized all fall back to the client's registration time, so older chains of one `client_id` share one `family`; tell those apart by following `successor` to `token`.
+- `family` names the chain of refresh tokens a client has been through, so you can tell connections apart. It is `-` when the token is unknown. A client that authorizes again starts a new chain. Tokens issued before the server recorded when a client was first authorized all fall back to the client's registration time, so older chains of one `client_id` share one `family`; tell those apart by following `successor` to `token`. Reuse revokes by `family`, so such older chains of one client are revoked together.
 - `successor` is the digest of the new refresh token the response carried. The next request's `token` equals it, so matching the two follows a chain one hop at a time. Count the hops from the `token authorization_code: success` line, whose `refresh=` is the start of the chain.
 - `token_age_ms` is how long ago the presented token was issued. `since_rotated_ms` is how long ago it was replaced, or `-` if it never was. `token_age_ms` is also `-` for a token loaded from a file written before the server recorded issue times.
 - `at` is the digest of the access token returned. `status` is the HTTP status of the reply.
@@ -130,7 +130,7 @@ What each `outcome` means:
 
 - `ok` is healthy. A large `duration` points at a slow disk or lock contention, for example right after the host wakes.
 - `reuse_detected` means a refresh token that was already used was presented again. The chain's active refresh tokens were revoked: `revoked_refresh` says how many (normally 1, the latest one; 0 if the chain was already revoked). `since_rotated_ms` says how long ago the token was used. A few seconds usually means the client lost the response or refreshed twice in parallel; a long time suggests that another party holds a copy. Compare `ua` and `xff` with the earlier lines of the same `family`. The client has to authorize again.
-- `unknown_token` means the client presented a token the server does not have. This happens after the token file was removed or the passphrase changed, after a chain was revoked and the client presents its newest token, after the token expired and was purged, or when its agent was revoked while the request was in flight.
+- `unknown_token` means the client presented a token the server does not have. This happens after the token file was removed or the passphrase changed, after a chain was revoked and the client presents its newest token (for example on its next attempt after a `reuse_detected`), after the token expired and was purged, or when its agent was revoked while the request was in flight.
 - `expired` means the server still has the token but it has passed its 90 days. Nothing is revoked.
 - `internal_error` means the server could not generate random bytes. `client_gone` should not happen; report it if you see it. Both fail the request and change nothing.
 - `client_mismatch` means the token was issued to a different client.
