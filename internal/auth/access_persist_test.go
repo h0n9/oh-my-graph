@@ -75,6 +75,61 @@ func TestAccessTokenSurvivesRestart(t *testing.T) {
 	}
 }
 
+// savedAccess returns the record the token file holds for a raw access token.
+func savedAccess(t *testing.T, srv *Server, access string) (persistedAccess, bool) {
+	t.Helper()
+	var entries map[string]persistedEntry
+	if err := json.Unmarshal(readTokenFile(t, srv), &entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		for _, at := range e.AccessTokens {
+			if at.Hash == hashToken(access) {
+				return at, true
+			}
+		}
+	}
+	return persistedAccess{}, false
+}
+
+// A loaded access token must be written back unchanged by the next save, so it
+// also survives a second restart.
+func TestLoadedAccessTokenSurvivesSecondRestart(t *testing.T) {
+	cfg, srv, clientID, refresh := connectedServer(t)
+	access, next := rotate(t, srv, clientID, refresh)
+
+	// The test flow grants no scope; set one so that losing it shows up.
+	var entries map[string]persistedEntry
+	if err := json.Unmarshal(readTokenFile(t, srv), &entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		for i := range e.AccessTokens {
+			e.AccessTokens[i].Scope = "mcp"
+		}
+	}
+	writeTokenFile(t, srv, entries)
+	before, ok := savedAccess(t, srv, access)
+	if !ok {
+		t.Fatal("access token not saved")
+	}
+
+	restarted := newTestServer(t, cfg)
+	rotate(t, restarted, clientID, next) // saves the loaded token again
+
+	after, ok := savedAccess(t, restarted, access)
+	if !ok {
+		t.Fatal("loaded access token dropped by the next save")
+	}
+	if !after.IssuedAt.Equal(before.IssuedAt) || !after.ExpiresAt.Equal(before.ExpiresAt) ||
+		after.Scope != before.Scope || after.Family != before.Family {
+		t.Fatalf("access token changed by the next save: %+v, want %+v", after, before)
+	}
+	if !accessTokenWorks(newTestServer(t, cfg), access) {
+		t.Fatal("access token rejected after second restart")
+	}
+}
+
 func TestExpiredAccessTokenDroppedOnLoad(t *testing.T) {
 	cfg, srv, clientID, refresh := connectedServer(t)
 	access, _ := rotate(t, srv, clientID, refresh)

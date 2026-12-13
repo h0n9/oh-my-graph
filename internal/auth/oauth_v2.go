@@ -85,9 +85,10 @@ const (
 
 	// sessionTTL is long on purpose: as long as the process stays up, the
 	// owner should only ever be asked for the passphrase once. In practice
-	// what actually forces re-auth is a process restart (e.g. a Sprites
-	// cold-wake), which wipes sessions along with everything else in this
-	// package's in-memory stores — not this TTL.
+	// what ends a browser session is a process restart (e.g. a Sprites
+	// cold-wake), not this TTL: sessions, pending auth codes and lastSeen
+	// are memory-only. Registered clients and tokens survive when their
+	// files are configured, so connected clients need no passphrase.
 	sessionTTL        = 90 * 24 * time.Hour
 	sessionCookieName = "omg_session"
 )
