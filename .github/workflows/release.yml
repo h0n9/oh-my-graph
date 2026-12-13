@@ -28,6 +28,9 @@ jobs:
             done
           done
 
+      - name: Write checksums
+        run: sha256sum oh-my-graph_*.tar.gz > checksums.txt
+
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,7 +41,8 @@ jobs:
             oh-my-graph_darwin_amd64.tar.gz \
             oh-my-graph_darwin_arm64.tar.gz \
             oh-my-graph_linux_amd64.tar.gz \
-            oh-my-graph_linux_arm64.tar.gz
+            oh-my-graph_linux_arm64.tar.gz \
+            checksums.txt
 
       - name: Open Homebrew formula PR
         env:
