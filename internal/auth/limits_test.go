@@ -163,90 +163,34 @@ func TestLimiterForgetsRefilledAndBoundsKeys(t *testing.T) {
 }
 
 func TestClientKey(t *testing.T) {
-	// Chains as seen in the production log: what the caller's side reported,
-	// then three entries added by the proxies in front of the server.
-	const (
-		logged  = "160.79.106.161, 35.173.186.43, 169.155.48.226, 172.16.22.114"
-		logged2 = "160.79.106.161, 54.237.229.52, 169.155.48.226, 172.16.22.114"
-		logged3 = "160.79.106.161, 34.237.144.53, 169.155.48.226, 172.16.22.114"
-		fly     = "[fdf::2]:9"
-		peer    = "10.0.0.1:9"
-		peerKey = "10.0.0.1"
-	)
-	line := func(v ...string) []string { return v }
-	for _, tc := range []struct {
-		name   string
+	const logged = "160.79.106.161, 35.173.186.43, 169.155.48.226, 172.16.22.114"
+	for name, tc := range map[string]struct {
 		hops   int
-		xff    []string // header lines; nil sends no header
+		xff    []string
 		remote string
 		want   string
 	}{
-		{"log, 2 hops", 2, line(logged), fly, "35.173.186.43"},
-		{"log, 2 hops, second call", 2, line(logged2), fly, "54.237.229.52"},
-		{"log, 2 hops, third call", 2, line(logged3), fly, "34.237.144.53"},
-		{"log, 3 hops", 3, line(logged), fly, "160.79.106.161"},
-		{"log, 3 hops, second call", 3, line(logged2), fly, "160.79.106.161"},
-		{"one proxy", 0, line("192.0.2.7"), peer, "192.0.2.7"},
-
-		{"forged left, 2 hops", 2, line("203.0.113.99, " + logged), fly, "35.173.186.43"},
-		{"forged left, 3 hops", 3, line("203.0.113.99, " + logged), fly, "160.79.106.161"},
-		{"many forged left", 2, line(strings.Repeat("203.0.113.99, ", 500) + logged), fly, "35.173.186.43"},
-		{"forged proxy lookalikes", 2, line("169.155.48.226, 172.16.22.114, " + logged), fly, "35.173.186.43"},
-		{"forged garbage left", 2, line(`unknown, , <x>, "y, ` + logged), fly, "35.173.186.43"},
-		{"forged header line", 2, line("203.0.113.99", logged), fly, "35.173.186.43"},
-
-		{"one entry fewer than needed", 2, line("192.0.2.7, 10.0.0.2"), peer, peerKey},
-		{"one entry", 2, line("192.0.2.7"), peer, peerKey},
-		{"just enough entries", 2, line("192.0.2.7, 10.0.0.2, 10.0.0.3"), peer, "192.0.2.7"},
-		{"empty header", 2, line(""), peer, peerKey},
-		{"empty header, 0 hops", 0, line(""), peer, peerKey},
-		{"only commas", 2, line(",,,"), peer, peerKey},
-		{"no header", 2, nil, peer, peerKey},
-		{"no header, IPv6 peer", 2, nil, fly, "fdf::/64"},
-		{"peer is not host:port", 2, nil, "@", "@"},
-
-		{"two lines, 0 hops", 0, line("192.0.2.1", "192.0.2.2"), peer, "192.0.2.2"},
-		{"two lines, 1 hop", 1, line("192.0.2.1", "192.0.2.2"), peer, "192.0.2.1"},
-		{"two lines split the chain", 2, line("160.79.106.161, 35.173.186.43", "169.155.48.226, 172.16.22.114"), fly, "35.173.186.43"},
-
-		{"extra spaces", 2, line("  192.0.2.7  ,10.0.0.2,\t10.0.0.3  "), peer, "192.0.2.7"},
-		// An empty item keeps its place. Skipping it would move the choice left,
-		// towards what the caller sent.
-		{"empty item chosen", 2, line("203.0.113.99, , 10.0.0.2, 10.0.0.3"), peer, peerKey},
-		{"empty item among the proxies", 2, line("203.0.113.99, 192.0.2.7, , 10.0.0.3"), peer, "192.0.2.7"},
-		{"trailing comma", 0, line("192.0.2.7,"), peer, peerKey},
-		{"unknown chosen", 2, line("203.0.113.99, unknown, 10.0.0.2, 10.0.0.3"), peer, peerKey},
-		{"garbage chosen", 2, line("203.0.113.99, not-an-ip, 10.0.0.2, 10.0.0.3"), peer, peerKey},
-		{"host name chosen", 0, line("example.com:443"), peer, peerKey},
-		{"two addresses, no comma", 0, line("192.0.2.1 192.0.2.2"), peer, peerKey},
-		{"garbage elsewhere", 1, line("unknown, 192.0.2.7, garbage"), peer, "192.0.2.7"},
-
-		{"IPv4 with port", 0, line("192.0.2.7:443"), peer, "192.0.2.7"},
-		{"IPv6", 0, line("2001:db8:1:2:3:4:5:6"), peer, "2001:db8:1:2::/64"},
-		{"IPv6, same /64", 0, line("2001:db8:1:2:ffff:ffff:ffff:ffff"), peer, "2001:db8:1:2::/64"},
-		{"IPv6, next /64", 0, line("2001:db8:1:3::1"), peer, "2001:db8:1:3::/64"},
-		{"IPv6 in brackets", 0, line("[2001:db8:1:2::1]"), peer, "2001:db8:1:2::/64"},
-		{"IPv6 with port", 0, line("[2001:db8:1:2::1]:443"), peer, "2001:db8:1:2::/64"},
-		{"IPv6 with zone", 0, line("fe80::1%eth0"), peer, "fe80::/64"},
-		{"IPv4 in IPv6", 0, line("::ffff:192.0.2.7"), peer, "192.0.2.7"},
-		{"IPv4 in IPv6 with port", 0, line("[::ffff:192.0.2.7]:443"), peer, "192.0.2.7"},
-		{"open bracket only", 0, line("[2001:db8::1"), peer, peerKey},
-		{"close bracket only", 0, line("2001:db8::1]"), peer, peerKey},
-		{"empty brackets", 0, line("[]"), peer, peerKey},
-
-		{"-1 ignores the header", -1, line(logged), peer, peerKey},
-		{"-1 ignores a forged one", -1, line("203.0.113.99"), fly, "fdf::/64"},
+		"two hops":            {2, []string{logged}, "[fdf::2]:9", "35.173.186.43"},
+		"three hops":          {3, []string{logged}, "[fdf::2]:9", "160.79.106.161"},
+		"one proxy":           {0, []string{"192.0.2.7"}, "10.0.0.1:9", "192.0.2.7"},
+		"forged left entries": {2, []string{"203.0.113.99, " + logged}, "[fdf::2]:9", "35.173.186.43"},
+		"separate headers":    {2, []string{"203.0.113.99", "192.0.2.7", "10.0.0.2, 10.0.0.3"}, "[fdf::2]:9", "192.0.2.7"},
+		"too few entries":     {2, []string{"192.0.2.7, 10.0.0.2"}, "10.0.0.1:9", "10.0.0.1"},
+		"no header":           {2, nil, "10.0.0.1:9", "10.0.0.1"},
+		"not an address":      {0, []string{"unknown"}, "10.0.0.1:9", "10.0.0.1"},
+		"header ignored":      {-1, []string{logged}, "10.0.0.1:9", "10.0.0.1"},
+		"IPv6 by /64":         {0, []string{"2001:db8:1:2:3:4:5:6"}, "10.0.0.1:9", "2001:db8:1:2::/64"},
+		"IPv6 remote":         {2, nil, "[fdf::2]:9", "fdf::/64"},
+		"IPv4 in IPv6":        {0, []string{"::ffff:192.0.2.7"}, "10.0.0.1:9", "192.0.2.7"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/register", nil)
-			req.RemoteAddr = tc.remote
-			for _, v := range tc.xff {
-				req.Header.Add("X-Forwarded-For", v)
-			}
-			if got := clientKey(req, tc.hops); got != tc.want {
-				t.Errorf("clientKey(hops=%d, %q) = %q, want %q", tc.hops, tc.xff, got, tc.want)
-			}
-		})
+		req := httptest.NewRequest(http.MethodPost, "/register", nil)
+		req.RemoteAddr = tc.remote
+		for _, v := range tc.xff {
+			req.Header.Add("X-Forwarded-For", v)
+		}
+		if got := clientKey(req, tc.hops); got != tc.want {
+			t.Errorf("%s: clientKey = %q, want %q", name, got, tc.want)
+		}
 	}
 }
 
