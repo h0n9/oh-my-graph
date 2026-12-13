@@ -164,7 +164,7 @@ func clientKey(r *http.Request, hops int) string {
 		// All header lines: a proxy may add its own instead of appending.
 		entries := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 		if i := len(entries) - 1 - hops; i >= 0 {
-			if addr, err := netip.ParseAddr(strings.TrimSpace(entries[i])); err == nil {
+			if addr, ok := parseEntry(strings.TrimSpace(entries[i])); ok {
 				return addrKey(addr)
 			}
 		}
@@ -173,6 +173,21 @@ func clientKey(r *http.Request, hops int) string {
 		return addrKey(ap.Addr())
 	}
 	return r.RemoteAddr
+}
+
+// parseEntry reads one X-Forwarded-For entry. Proxies write a bare address, but
+// some add a port or put an IPv6 address in brackets.
+func parseEntry(s string) (netip.Addr, bool) {
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr(), true
+	}
+	if inner, ok := strings.CutPrefix(s, "["); ok {
+		if s, ok = strings.CutSuffix(inner, "]"); !ok {
+			return netip.Addr{}, false
+		}
+	}
+	addr, err := netip.ParseAddr(s)
+	return addr, err == nil
 }
 
 func addrKey(addr netip.Addr) string {
