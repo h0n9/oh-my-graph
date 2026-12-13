@@ -134,7 +134,7 @@ func seedFullClient(s *Server, id string) {
 	addClient(s, id, "Agent "+id, now.Add(-48*time.Hour))
 	addRefresh(s, "r-"+id, id, now.Add(-24*time.Hour), now, now.Add(time.Hour))
 	s.mu.Lock()
-	s.tokens["at-"+id] = &accessToken{ClientID: id, ExpiresAt: now.Add(time.Hour)}
+	s.tokens[hashToken("at-"+id)] = &accessToken{ClientID: id, ExpiresAt: now.Add(time.Hour)}
 	s.codes["code-"+id] = &authCode{ClientID: id, ExpiresAt: now.Add(time.Minute)}
 	s.lastSeen[id] = now
 	s.mu.Unlock()
@@ -153,7 +153,7 @@ func TestRevokeClientRemovesEverythingForThatClientOnly(t *testing.T) {
 	if _, ok := s.clients["x"]; ok {
 		t.Error("registration for x survived")
 	}
-	if _, ok := s.tokens["at-x"]; ok {
+	if _, ok := s.tokens[hashToken("at-x")]; ok {
 		t.Error("access token for x survived")
 	}
 	if _, ok := s.refreshTokens["r-x"]; ok {
@@ -167,7 +167,7 @@ func TestRevokeClientRemovesEverythingForThatClientOnly(t *testing.T) {
 	}
 	for name, present := range map[string]bool{
 		"client":  s.clients["y"] != nil,
-		"access":  s.tokens["at-y"] != nil,
+		"access":  s.tokens[hashToken("at-y")] != nil,
 		"refresh": s.refreshTokens["r-y"] != nil,
 		"code":    s.codes["code-y"] != nil,
 	} {
@@ -340,7 +340,7 @@ func TestPruneStale(t *testing.T) {
 
 	addClient(s, "stale", "Stale", old) // nothing live, old enough: pruned
 	s.mu.Lock()
-	s.tokens["at-stale"] = &accessToken{ClientID: "stale", ExpiresAt: now.Add(-time.Hour)} // expired
+	s.tokens[hashToken("at-stale")] = &accessToken{ClientID: "stale", ExpiresAt: now.Add(-time.Hour)} // expired
 	s.mu.Unlock()
 	addRefresh(s, "r-stale", "stale", old, old, now.Add(-time.Minute)) // expired
 
@@ -360,7 +360,7 @@ func TestPruneStale(t *testing.T) {
 
 	addClient(s, "access-only", "AccessOnly", old) // unexpired access token only: kept
 	s.mu.Lock()
-	s.tokens["at-access"] = &accessToken{ClientID: "access-only", ExpiresAt: now.Add(time.Minute)}
+	s.tokens[hashToken("at-access")] = &accessToken{ClientID: "access-only", ExpiresAt: now.Add(time.Minute)}
 	s.mu.Unlock()
 
 	n, err := s.PruneStale()
@@ -375,7 +375,7 @@ func TestPruneStale(t *testing.T) {
 	if _, ok := s.clients["stale"]; ok {
 		t.Error("stale client was not pruned")
 	}
-	if _, ok := s.tokens["at-stale"]; ok {
+	if _, ok := s.tokens[hashToken("at-stale")]; ok {
 		t.Error("pruned client's expired access token was not deleted")
 	}
 	if _, ok := s.refreshTokens["r-stale"]; ok {

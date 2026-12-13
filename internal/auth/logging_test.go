@@ -604,7 +604,7 @@ func TestBearerRejectionLogsChainOfKnownToken(t *testing.T) {
 	id, redirectURI := registerClient(t, ts.URL)
 	access, refresh := authorizeAndExchange(t, noRedirectClient(), ts.URL, id, redirectURI, "pw")
 	srv.mu.Lock()
-	srv.tokens[access].ExpiresAt = time.Now().Add(-2 * time.Second)
+	srv.tokens[hashToken(access)].ExpiresAt = time.Now().Add(-2 * time.Second)
 	srv.mu.Unlock()
 	buf := captureLog(t)
 
@@ -649,7 +649,7 @@ func TestNoRawTokenInAnyLogLine(t *testing.T) {
 	bearerGet(srv, access, "ua") // after rotation
 	bearerGet(srv, tokenField(t, body, "access_token"), "ua")
 	srv.mu.Lock()
-	srv.tokens[access].ExpiresAt = time.Now().Add(-time.Second)
+	srv.tokens[hashToken(access)].ExpiresAt = time.Now().Add(-time.Second)
 	srv.mu.Unlock()
 	bearerGet(srv, access, "ua")        // rejected
 	refreshRequest(t, srv, id, refresh) // reuse: revokes the chain
@@ -770,7 +770,7 @@ func TestPersistedFilesKeepTheirFields(t *testing.T) {
 		t.Fatalf("want a used and a current token, got %d", len(tokens))
 	}
 	// The exact set: nothing added by the logging, nothing lost.
-	want := []string{"ClientID", "ConnectedAt", "ExpiresAt", "IssuedAt", "LastUsedAt", "Scope", "SupersededAt"}
+	want := []string{"AccessTokens", "ClientID", "ConnectedAt", "ExpiresAt", "IssuedAt", "LastUsedAt", "Scope", "SupersededAt"}
 	for h, rt := range tokens {
 		var got []string
 		for k := range rt {

@@ -179,8 +179,8 @@ func bearerRequest(t *testing.T, h http.Handler, token string) int {
 func TestRequireBearerRecordsLastSeenOnlyForValidTokens(t *testing.T) {
 	srv := newTestServer(t, Config{Issuer: "http://test.local", OwnerPassphrase: "pw"})
 	srv.mu.Lock()
-	srv.tokens["good"] = &accessToken{ClientID: "c-good", ExpiresAt: time.Now().Add(time.Hour)}
-	srv.tokens["old"] = &accessToken{ClientID: "c-old", ExpiresAt: time.Now().Add(-time.Hour)}
+	srv.tokens[hashToken("good")] = &accessToken{ClientID: "c-good", ExpiresAt: time.Now().Add(time.Hour)}
+	srv.tokens[hashToken("old")] = &accessToken{ClientID: "c-old", ExpiresAt: time.Now().Add(-time.Hour)}
 	srv.mu.Unlock()
 
 	h := srv.RequireBearer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
