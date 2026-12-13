@@ -22,29 +22,6 @@ func validMeta() map[string]any {
 	return map[string]any{"client_name": "c", "redirect_uris": []string{"http://client.example/cb"}}
 }
 
-// from sets the address a request comes from, as one proxy would report it.
-func from(req *http.Request, ip string) *http.Request {
-	req.RemoteAddr = ip + ":1234"
-	return req
-}
-
-func registerFrom(srv *Server, ip string) *httptest.ResponseRecorder {
-	raw, _ := json.Marshal(validMeta())
-	rec := httptest.NewRecorder()
-	srv.handleRegister(rec, from(httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(string(raw))), ip))
-	return rec
-}
-
-func loginFrom(srv *Server, ip, passphrase string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(url.Values{"passphrase": {passphrase}}.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	rec := httptest.NewRecorder()
-	srv.handleLogin(rec, from(req, ip))
-	return rec
-}
-
-func testIP(i int) string { return fmt.Sprintf("198.51.%d.%d", i/250, i%250+1) }
-
 // fakeClock drives a limiter by hand.
 func fakeClock(l *limiter) *time.Time {
 	now := time.Now()
@@ -88,109 +65,24 @@ func TestRegisterRejectsOversizedMetadata(t *testing.T) {
 	}
 }
 
-func TestRegisterRateLimitPerIP(t *testing.T) {
-	srv := newBareServer(t)
-	now := fakeClock(srv.registerLimit)
-	for i := range registerPerIPBurst {
-		if rec := registerFrom(srv, "192.0.2.1"); rec.Code != http.StatusCreated {
-			t.Fatalf("registration %d: status %d", i, rec.Code)
-		}
-	}
-	// Refused requests cost the shared limit nothing.
-	for range registerBurst * 2 {
-		rec := registerFrom(srv, "192.0.2.1")
-		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "300" {
-			t.Fatalf("status %d Retry-After %q, want 429 and 300", rec.Code, rec.Header().Get("Retry-After"))
-		}
-	}
-	if len(srv.clients) != registerPerIPBurst {
-		t.Fatalf("%d clients stored, want %d", len(srv.clients), registerPerIPBurst)
-	}
-	if rec := registerFrom(srv, "192.0.2.2"); rec.Code != http.StatusCreated {
-		t.Fatalf("another address: status %d", rec.Code)
-	}
-	*now = now.Add(registerPerIPEvery)
-	if rec := registerFrom(srv, "192.0.2.1"); rec.Code != http.StatusCreated {
-		t.Fatalf("after the interval: status %d", rec.Code)
-	}
-}
-
-func TestRegisterSharedLimitBacksUpPerIP(t *testing.T) {
+func TestRegisterRateLimit(t *testing.T) {
 	srv := newBareServer(t)
 	now := fakeClock(srv.registerLimit)
 	for i := range registerBurst {
-		if rec := registerFrom(srv, testIP(i)); rec.Code != http.StatusCreated {
+		if rec := registerRecorder(srv, validMeta()); rec.Code != http.StatusCreated {
 			t.Fatalf("registration %d: status %d", i, rec.Code)
 		}
 	}
-	rec := registerFrom(srv, testIP(registerBurst))
+	rec := registerRecorder(srv, validMeta())
 	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "10" {
 		t.Fatalf("status %d Retry-After %q, want 429 and 10", rec.Code, rec.Header().Get("Retry-After"))
 	}
-	if len(srv.registerLimit.keys) != registerBurst {
-		t.Fatalf("a refused address was stored: %d keys", len(srv.registerLimit.keys))
+	if len(srv.clients) != registerBurst {
+		t.Fatalf("%d clients stored, want %d", len(srv.clients), registerBurst)
 	}
 	*now = now.Add(registerEvery)
-	if rec := registerFrom(srv, testIP(registerBurst)); rec.Code != http.StatusCreated {
+	if rec := registerRecorder(srv, validMeta()); rec.Code != http.StatusCreated {
 		t.Fatalf("after the interval: status %d", rec.Code)
-	}
-}
-
-func TestLimiterForgetsRefilledAndBoundsKeys(t *testing.T) {
-	// A shared rate too loose to matter, so only the map bound does.
-	l := newLimiter(rate{10 * maxLimiterKeys, time.Second}, rate{2, time.Hour})
-	now := fakeClock(l)
-	l.take("drained")
-	l.take("drained")
-	for i := range maxLimiterKeys * 2 {
-		l.take(testIP(i))
-		if len(l.keys) > maxLimiterKeys {
-			t.Fatalf("%d keys, want at most %d", len(l.keys), maxLimiterKeys)
-		}
-	}
-	if ok, _ := l.take("drained"); ok {
-		t.Fatal("a spread of addresses reset a drained bucket")
-	}
-	*now = now.Add(2 * time.Hour)
-	l.take("new")
-	if len(l.keys) != 1 {
-		t.Fatalf("%d keys after everything refilled, want 1", len(l.keys))
-	}
-	l.refund("new")
-	if len(l.keys) != 0 {
-		t.Fatalf("a refunded key was kept: %d keys", len(l.keys))
-	}
-}
-
-func TestClientKey(t *testing.T) {
-	const logged = "160.79.106.161, 35.173.186.43, 169.155.48.226, 172.16.22.114"
-	for name, tc := range map[string]struct {
-		hops   int
-		xff    []string
-		remote string
-		want   string
-	}{
-		"two hops":            {2, []string{logged}, "[fdf::2]:9", "35.173.186.43"},
-		"three hops":          {3, []string{logged}, "[fdf::2]:9", "160.79.106.161"},
-		"one proxy":           {0, []string{"192.0.2.7"}, "10.0.0.1:9", "192.0.2.7"},
-		"forged left entries": {2, []string{"203.0.113.99, " + logged}, "[fdf::2]:9", "35.173.186.43"},
-		"separate headers":    {2, []string{"203.0.113.99", "192.0.2.7", "10.0.0.2, 10.0.0.3"}, "[fdf::2]:9", "192.0.2.7"},
-		"too few entries":     {2, []string{"192.0.2.7, 10.0.0.2"}, "10.0.0.1:9", "10.0.0.1"},
-		"no header":           {2, nil, "10.0.0.1:9", "10.0.0.1"},
-		"not an address":      {0, []string{"unknown"}, "10.0.0.1:9", "10.0.0.1"},
-		"header ignored":      {-1, []string{logged}, "10.0.0.1:9", "10.0.0.1"},
-		"IPv6 by /64":         {0, []string{"2001:db8:1:2:3:4:5:6"}, "10.0.0.1:9", "2001:db8:1:2::/64"},
-		"IPv6 remote":         {2, nil, "[fdf::2]:9", "fdf::/64"},
-		"IPv4 in IPv6":        {0, []string{"::ffff:192.0.2.7"}, "10.0.0.1:9", "192.0.2.7"},
-	} {
-		req := httptest.NewRequest(http.MethodPost, "/register", nil)
-		req.RemoteAddr = tc.remote
-		for _, v := range tc.xff {
-			req.Header.Add("X-Forwarded-For", v)
-		}
-		if got := clientKey(req, tc.hops); got != tc.want {
-			t.Errorf("%s: clientKey = %q, want %q", name, got, tc.want)
-		}
 	}
 }
 
@@ -292,9 +184,7 @@ func TestPassphraseLimitSharedByLoginAndAuthorize(t *testing.T) {
 			t.Fatalf("correct passphrase: status %d", rec.Code)
 		}
 	}
-	// authorizeRequest and loginPost share httptest's address, so five wrong
-	// guesses across the two routes use up its limit.
-	for i := range passphrasePerIPBurst {
+	for i := range passphraseBurst {
 		var rec *httptest.ResponseRecorder
 		if i%2 == 0 {
 			rec = loginPost(srv, "wrong", "/")
@@ -307,8 +197,8 @@ func TestPassphraseLimitSharedByLoginAndAuthorize(t *testing.T) {
 	}
 	// Now even the right one is not checked, at either route.
 	for _, rec := range []*httptest.ResponseRecorder{loginPost(srv, loginTestPassphrase, "/"), authorize(loginTestPassphrase)} {
-		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "300" {
-			t.Fatalf("status %d Retry-After %q, want 429 and 300", rec.Code, rec.Header().Get("Retry-After"))
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "30" {
+			t.Fatalf("status %d Retry-After %q, want 429 and 30", rec.Code, rec.Header().Get("Retry-After"))
 		}
 		if !strings.Contains(rec.Body.String(), tooManyAttempts) {
 			t.Fatalf("form lacks the message: %s", rec.Body)
@@ -317,25 +207,9 @@ func TestPassphraseLimitSharedByLoginAndAuthorize(t *testing.T) {
 	if len(srv.codes) != 0 {
 		t.Fatal("a code was issued while limited")
 	}
-	if rec := loginFrom(srv, "192.0.2.2", loginTestPassphrase); rec.Code != http.StatusSeeOther {
-		t.Fatalf("owner at another address: status %d", rec.Code)
-	}
-	*now = now.Add(passphrasePerIPEvery)
+	*now = now.Add(passphraseEvery)
 	if rec := loginPost(srv, loginTestPassphrase, "/"); rec.Code != http.StatusSeeOther {
 		t.Fatalf("after the interval: status %d", rec.Code)
-	}
-}
-
-func TestPassphraseSharedLimitBacksUpPerIP(t *testing.T) {
-	srv := newLoginLogServer(t)
-	fakeClock(srv.passphraseLimit)
-	for i := range passphraseBurst {
-		if rec := loginFrom(srv, testIP(i), "wrong"); rec.Code != http.StatusOK {
-			t.Fatalf("guess %d: status %d", i, rec.Code)
-		}
-	}
-	if rec := loginFrom(srv, testIP(passphraseBurst), "wrong"); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("status %d, want 429", rec.Code)
 	}
 }
 

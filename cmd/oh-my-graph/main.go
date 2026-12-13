@@ -30,7 +30,6 @@ func main() {
 	port := flag.Int("port", 7780, "HTTP listen port")
 	data := flag.String("data", "", "data directory (default: ~/.oh-my-graph)")
 	authEnabled := flag.Bool("auth", false, "require owner auth (OAuth 2.1 DCR+PKCE bearer on /mcp and /omg-mcp, owner-session cookie login on the viz UI) using a shared passphrase; reads OMG_ISSUER and OMG_OWNER_PASSPHRASE")
-	proxyHops := flag.Int("trusted-proxy-hops", 2, "with --auth, how many X-Forwarded-For entries from the right were added by your own proxies; per-IP rate limits use the entry before them. -1 ignores the header (use it when clients connect directly)")
 	flag.Parse()
 
 	dir := resolveDir(*data)
@@ -52,7 +51,6 @@ func main() {
 			OwnerPassphrase:   passphrase,
 			ClientsFile:       filepath.Join(dir, "oauth-clients.json"),
 			RefreshTokensFile: filepath.Join(dir, "oauth-refresh-tokens.enc"),
-			TrustedProxyHops:  *proxyHops,
 		})
 		authSrv.RegisterRoutes(mux)
 		mcpHandler = authSrv.RequireBearer(mcpServer)

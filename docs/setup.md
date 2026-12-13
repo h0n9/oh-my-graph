@@ -94,28 +94,12 @@ oh-my-graph --auth
 
 This turns on a full OAuth 2.1 Authorization Code + PKCE flow with Dynamic Client Registration — MCP clients self-register and your browser prompts once for the passphrase; bearer tokens on `/mcp` and `/omg-mcp` authorize every call after that. The web UI, including topic management, uses a separate session cookie issued by the in-app `/login` page after you enter the same passphrase.
 
-Unauthenticated requests are limited, per caller address and, as a backstop, across all callers. Each limit allows a burst, then one more per interval, and answers `429` when empty:
+Unauthenticated requests are limited:
 
-| | Per address | All callers |
-| --- | --- | --- |
-| Wrong passphrases (`/login` and `/authorize` together) | 5, then 1 every 5 minutes | 10, then 1 every 30 seconds |
-| Registrations (`/register`) | 5, then 1 every 5 minutes | 30, then 1 every 10 seconds |
+- After 10 wrong passphrases at `/login` and `/authorize` (counted together), the server answers `429` and checks one more every 30 seconds. The limit is shared by all callers, so someone guessing can also make you wait. Connected clients are not affected.
+- `/register` accepts 30 registrations at once, then one every 10 seconds, with a 16 KB body, up to 10 redirect URIs of 2048 bytes and a 256-byte client name. It keeps at most 200 clients: past that, the ones unused the longest and holding no token are removed.
 
-Connected clients are not affected. Someone guessing from many addresses can still use up the shared limit and make you wait. `/register` also takes at most a 16 KB body, 10 redirect URIs of 2048 bytes and a 256-byte client name. The server keeps at most 200 clients: past that, the ones unused the longest and holding no token are removed. Restarting the server resets the rate limits.
-
-The caller address comes from `X-Forwarded-For`. Each proxy appends the address it was reached from, so `--trusted-proxy-hops` says how many entries at the right were added by your own proxies, and the entry before them is used. The default is `2`. IPv6 addresses are counted by `/64`, and the TCP peer address is used if the header has too few entries.
-
-| How clients reach the server | `--trusted-proxy-hops` |
-| --- | --- |
-| Directly, with no proxy | `-1` (ignore the header) |
-| One reverse proxy that appends to the header | `0` |
-| More proxies | one less than the number of entries they add |
-
-Set it to match your setup. Too high, or any value other than `-1` with no proxy, lets a caller choose its own address and leaves only the shared limits. Too low puts callers who share a proxy under one address. To check, send a wrong passphrase and read `client=` in the `login POST: incorrect passphrase` log line; it should be your own public IP:
-
-```sh
-curl -4 -H 'X-Forwarded-For: 203.0.113.99' -d passphrase=wrong https://your-public-base-url/login
-```
+Restarting the server resets both rate limits.
 
 To see which AI clients are connected and cut one off, open `/agents` in the web UI. See [Manage connected agents](using-the-graph.md#manage-connected-agents).
 
