@@ -19,11 +19,11 @@
 // recover from their client_id becoming unknown -- unlike token expiry, which
 // they're built to handle gracefully.
 //
-// Because refresh tokens now survive restarts, "restart the server" is no
-// longer a way to revoke a leaked refresh token. Use RevokeClient (the
-// Connected Agents page) to revoke one client, or delete
-// Config.RefreshTokensFile or rotate Config.OwnerPassphrase to force every
-// client to re-authenticate at once.
+// Because both kinds of token survive restarts, "restart the server" is no
+// way to revoke a leaked one. Use RevokeClient (the Connected Agents page) to
+// revoke one client, or delete Config.RefreshTokensFile or rotate
+// Config.OwnerPassphrase, then restart, to force every client to
+// re-authenticate at once.
 //
 // Refresh and access tokens are keyed by their SHA-256 hash, not their raw
 // value, in both the in-memory maps and the persisted file -- defense in depth so a
@@ -580,8 +580,9 @@ func (s *Server) RequireBearer(next http.Handler) http.Handler {
 
 		tok := strings.TrimPrefix(authz, prefix)
 		now := time.Now()
+		hash := hashToken(tok) // before taking s.mu
 		s.mu.Lock()
-		at, ok := s.tokens[hashToken(tok)]
+		at, ok := s.tokens[hash]
 		expired := ok && now.After(at.ExpiresAt)
 		// What to log once s.mu is released. Everything is read here, under the
 		// lock, so the log lines never touch shared state.
