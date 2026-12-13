@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -160,6 +161,50 @@ func TestRevokeClientRemovesPersistedAccessTokens(t *testing.T) {
 	if got := len(newTestServer(t, cfg).tokens); got != 0 {
 		t.Fatalf("loaded %d access tokens after disconnect", got)
 	}
+}
+
+func TestPruneStaleRewritesTokenFile(t *testing.T) {
+	cfg, srv, clientID, _ := connectedServer(t)
+	past := time.Now().Add(-2 * pruneGrace)
+	srv.mu.Lock()
+	srv.clients[clientID].CreatedAt = past
+	srv.clients[clientID].LastAuthorizeAt = past
+	for _, at := range srv.tokens {
+		at.ExpiresAt = past
+	}
+	for _, rt := range srv.refreshTokens {
+		rt.ExpiresAt = past
+	}
+	srv.mu.Unlock()
+
+	if n, err := srv.PruneStale(); err != nil || n != 1 {
+		t.Fatalf("PruneStale = %d, %v, want 1 client", n, err)
+	}
+	if got := string(readTokenFile(t, srv)); got != "{}" {
+		t.Fatalf("token file after prune: %s", got)
+	}
+	if got := len(newTestServer(t, cfg).tokens); got != 0 {
+		t.Fatalf("loaded %d access tokens after prune", got)
+	}
+}
+
+// Loaded access tokens are used by many requests at once; run with -race.
+func TestLoadedAccessTokenConcurrentUse(t *testing.T) {
+	cfg, srv, clientID, refresh := connectedServer(t)
+	access, _ := rotate(t, srv, clientID, refresh)
+	restarted := newTestServer(t, cfg)
+
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !accessTokenWorks(restarted, access) {
+				t.Error("access token rejected after restart")
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // A file written by v0.22.0 holds plain refresh tokens, built here without the
