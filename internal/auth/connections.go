@@ -191,18 +191,9 @@ func (s *Server) RevokeClient(id string) error {
 	return s.persistAll()
 }
 
-// PruneStale removes registrations that are dead weight: no unexpired access
-// or refresh token, no pending authorization code, and neither registered nor
-// last seen at /authorize within pruneGrace (so a client mid-authorization is
-// never removed). It returns how many were removed. If any were removed it
-// persists both files and returns any error. If it only dropped expired
-// refresh tokens, it saves just the token file, logging rather than returning
-// a failure.
-func (s *Server) PruneStale() (int, error) {
-	now := time.Now()
-
-	s.mu.Lock()
-	purged := s.purgeExpiredLocked(now) // idle servers never persist otherwise
+// liveClientsLocked is the set of clients holding an unexpired access token,
+// refresh token or authorization code. The caller must hold s.mu.
+func (s *Server) liveClientsLocked(now time.Time) map[string]bool {
 	live := make(map[string]bool)
 	for _, at := range s.tokens {
 		if !now.After(at.ExpiresAt) {
@@ -221,6 +212,22 @@ func (s *Server) PruneStale() (int, error) {
 			live[ac.ClientID] = true
 		}
 	}
+	return live
+}
+
+// PruneStale removes registrations that are dead weight: no unexpired access
+// or refresh token, no pending authorization code, and neither registered nor
+// last seen at /authorize within pruneGrace (so a client mid-authorization is
+// never removed). It returns how many were removed. If any were removed it
+// persists both files and returns any error. If it only dropped expired
+// refresh tokens, it saves just the token file, logging rather than returning
+// a failure.
+func (s *Server) PruneStale() (int, error) {
+	now := time.Now()
+
+	s.mu.Lock()
+	purged := s.purgeExpiredLocked(now) // idle servers never persist otherwise
+	live := s.liveClientsLocked(now)
 
 	var stale []string
 	for id, c := range s.clients {

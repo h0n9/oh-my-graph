@@ -218,6 +218,13 @@ type Server struct {
 	authorizeSuccessTmpl *template.Template
 	loginTmpl            *template.Template
 
+	registerLimit   *limiter // successful /register calls, each a disk write
+	passphraseLimit *limiter // wrong passphrases at /login and /authorize
+
+	// clientsWriteMu orders writes of the clients file, so that the write
+	// itself can happen without mu. Take it before mu, never after.
+	clientsWriteMu sync.Mutex
+
 	mu            sync.Mutex
 	clients       map[string]*client
 	codes         map[string]*authCode
@@ -242,6 +249,8 @@ func NewServer(cfg Config) *Server {
 	s := &Server{
 		issuer:               strings.TrimRight(cfg.Issuer, "/"),
 		ownerPassphrase:      cfg.OwnerPassphrase,
+		registerLimit:        newLimiter(registerBurst, registerEvery),
+		passphraseLimit:      newLimiter(passphraseBurst, passphraseEvery),
 		clientsFile:          cfg.ClientsFile,
 		refreshTokensFile:    cfg.RefreshTokensFile,
 		authorizeTmpl:        template.Must(template.New("authorize").Parse(authorizeHTML)),
@@ -335,21 +344,23 @@ func writeFileAtomic(path string, data []byte) (err error) {
 // revoke/prune surface the error so a revocation never silently fails to
 // reach disk.
 //
-// It holds s.mu for the entire marshal+write, like persistRefreshTokens, so a
+// It holds s.clientsWriteMu from the snapshot to the end of the write, so a
 // concurrent /register or revoke can't have its newer snapshot overwritten on
-// disk by an older one (which could resurrect a removed client).
+// disk by an older one (which could resurrect a removed client). s.mu is held
+// only for the snapshot: /register is unauthenticated, and its disk write
+// (including fsync) must not stall token checks.
 //
 // It must NOT be called with s.mu already held (sync.Mutex is not reentrant).
-// The file write (including fsync) happens under the lock on purpose; do not
-// release it early to recover latency, that reintroduces the stale-snapshot race.
 func (s *Server) persistClients() error {
 	if s.clientsFile == "" {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.clientsWriteMu.Lock()
+	defer s.clientsWriteMu.Unlock()
 
+	s.mu.Lock()
 	data, err := json.MarshalIndent(s.clients, "", "  ")
+	s.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("persistClients: marshal: %w", err)
 	}
@@ -475,7 +486,7 @@ func (s *Server) loadRefreshTokens() (warned bool) {
 // in-memory tokens and atomically writes them to disk,
 // AES-256-GCM-encrypted under s.encKey.
 //
-// Like persistClients, this holds s.mu for the *entire* marshal+encrypt+
+// This holds s.mu for the *entire* marshal+encrypt+
 // write sequence, not just the marshal. Releasing the lock before I/O would
 // let two concurrent /token calls' writes land on disk out of order and
 // resurrect an already-rotated refresh token. Do not "simplify" this to a
@@ -790,7 +801,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req registerRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxRegisterBytes)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			log.Printf("oh-my-graph/auth: register: rejected: body over %d bytes %s", maxRegisterBytes, reqMeta(r))
+			writeOAuthError(w, http.StatusRequestEntityTooLarge, "invalid_client_metadata", "request body too large")
+			return
+		}
 		log.Printf("oh-my-graph/auth: register: malformed JSON body: %q %s", clip(err.Error()), reqMeta(r))
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "malformed JSON body")
 		return
@@ -803,7 +821,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris is required")
 		return
 	}
+	if len(req.RedirectURIs) > maxRedirectURIs || len(req.ClientName) > maxClientNameLen || len(req.TokenEndpointAuthMethod) > maxAuthMethodLen {
+		log.Printf("oh-my-graph/auth: register: rejected: metadata over limits %s", reqMeta(r))
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata",
+			fmt.Sprintf("limits: %d redirect_uris, %d bytes of client_name, %d bytes of token_endpoint_auth_method", maxRedirectURIs, maxClientNameLen, maxAuthMethodLen))
+		return
+	}
 	for _, u := range req.RedirectURIs {
+		if len(u) > maxRedirectURILen {
+			log.Printf("oh-my-graph/auth: register: rejected: redirect_uris entry over %d bytes %s", maxRedirectURILen, reqMeta(r))
+			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris entry too long")
+			return
+		}
 		parsed, err := url.ParseRequestURI(u)
 		if err != nil || parsed.Scheme == "" {
 			log.Printf("oh-my-graph/auth: register: rejected: invalid redirect_uris entry %q: %q %s", clip(u), clip(fmt.Sprint(err)), reqMeta(r))
@@ -852,7 +881,20 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		resp["client_secret_expires_at"] = 0
 	}
 
+	if ok, wait := s.registerLimit.take(); !ok {
+		log.Printf("oh-my-graph/auth: register: rejected: rate limited %s", reqMeta(r))
+		setRetryAfter(w, wait)
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many registrations, try again later")
+		return
+	}
+
 	s.mu.Lock()
+	if !s.makeRoomForClientLocked(c.CreatedAt) {
+		s.mu.Unlock()
+		log.Printf("oh-my-graph/auth: register: rejected: %d registrations, none unused %s", maxClients, reqMeta(r))
+		writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "client registration limit reached")
+		return
+	}
 	s.clients[clientID] = c
 	s.mu.Unlock()
 	if err := s.persistClients(); err != nil {
@@ -1126,6 +1168,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		s.renderAuthorizeForm(w, p, c.Name, "")
 
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxOAuthForm)
 		if err := r.ParseForm(); err != nil {
 			log.Printf("oh-my-graph/auth: authorize POST: invalid form body: %v", err)
 			http.Error(w, "invalid form body", http.StatusBadRequest)
@@ -1144,8 +1187,16 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		passphrase := r.PostForm.Get("passphrase")
-		if subtle.ConstantTimeCompare([]byte(passphrase), []byte(s.ownerPassphrase)) != 1 {
+		correct, wait := s.checkPassphrase(r.PostForm.Get("passphrase"))
+		if wait > 0 {
+			log.Printf("oh-my-graph/auth: authorize POST: rate limited for client_id=%s %s", p.ClientID, reqMeta(r))
+			setRetryAfter(w, wait)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusTooManyRequests)
+			s.renderAuthorizeForm(w, p, c.Name, tooManyAttempts)
+			return
+		}
+		if !correct {
 			log.Printf("oh-my-graph/auth: authorize POST: incorrect passphrase for client_id=%s", p.ClientID)
 			s.renderAuthorizeForm(w, p, c.Name, "Incorrect passphrase. Try again.")
 			return
@@ -1222,6 +1273,23 @@ func redirectWithError(w http.ResponseWriter, r *http.Request, redirectURI, stat
 	}
 	u.RawQuery = q.Encode()
 	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+const tooManyAttempts = "Too many wrong passphrases. Wait a little, then try again."
+
+// checkPassphrase compares a submitted passphrase with the owner's, allowing
+// only so many wrong ones (see passphraseLimit). A positive wait means the
+// attempt was not checked at all, right or wrong.
+func (s *Server) checkPassphrase(submitted string) (correct bool, wait time.Duration) {
+	ok, wait := s.passphraseLimit.take() // before comparing, so parallel guesses count
+	if !ok {
+		return false, wait
+	}
+	if subtle.ConstantTimeCompare([]byte(submitted), []byte(s.ownerPassphrase)) != 1 {
+		return false, 0
+	}
+	s.passphraseLimit.refund()
+	return true, 0
 }
 
 // --- /login ---
@@ -1333,6 +1401,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.renderLoginForm(w, next, "")
 
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxOAuthForm)
 		if err := r.ParseForm(); err != nil {
 			log.Printf("oh-my-graph/auth: login POST: invalid form body: %v", err)
 			http.Error(w, "invalid form body", http.StatusBadRequest)
@@ -1340,8 +1409,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		next := sanitizeNext(r.PostForm.Get("next"))
 
-		passphrase := r.PostForm.Get("passphrase")
-		if subtle.ConstantTimeCompare([]byte(passphrase), []byte(s.ownerPassphrase)) != 1 {
+		correct, wait := s.checkPassphrase(r.PostForm.Get("passphrase"))
+		if wait > 0 {
+			log.Printf("oh-my-graph/auth: login POST: rate limited %s", reqMeta(r))
+			setRetryAfter(w, wait)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusTooManyRequests)
+			s.renderLoginForm(w, next, tooManyAttempts)
+			return
+		}
+		if !correct {
 			log.Printf("oh-my-graph/auth: login POST: incorrect passphrase")
 			s.renderLoginForm(w, next, "Incorrect passphrase. Try again.")
 			return
@@ -1405,6 +1482,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthForm)
 	if err := r.ParseForm(); err != nil {
 		log.Printf("oh-my-graph/auth: token: malformed form body: %v", err)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "malformed form body")

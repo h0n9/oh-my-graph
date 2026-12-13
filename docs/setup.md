@@ -94,6 +94,13 @@ oh-my-graph --auth
 
 This turns on a full OAuth 2.1 Authorization Code + PKCE flow with Dynamic Client Registration — MCP clients self-register and your browser prompts once for the passphrase; bearer tokens on `/mcp` and `/omg-mcp` authorize every call after that. The web UI, including topic management, uses a separate session cookie issued by the in-app `/login` page after you enter the same passphrase.
 
+Unauthenticated requests are limited:
+
+- After 10 wrong passphrases at `/login` and `/authorize` (counted together), the server answers `429` and checks one more every 30 seconds. The limit is shared by all callers, so someone guessing can also make you wait. Connected clients are not affected.
+- `/register` accepts 30 registrations at once, then one every 10 seconds, with a 16 KB body, up to 10 redirect URIs of 2048 bytes and a 256-byte client name. It keeps at most 200 clients: past that, the ones unused the longest and holding no token are removed.
+
+Restarting the server resets both rate limits.
+
 To see which AI clients are connected and cut one off, open `/agents` in the web UI. See [Manage connected agents](using-the-graph.md#manage-connected-agents).
 
 ### Token lifetimes and dropped connections
