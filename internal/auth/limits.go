@@ -3,8 +3,10 @@ package auth
 import (
 	"math"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -13,10 +15,9 @@ import (
 // is open by spec and /login and /authorize are where the passphrase can be
 // guessed, so each is bounded here.
 //
-// The two rate limits are global, not per caller: behind a proxy every request
-// has the proxy's address, and X-Forwarded-For can be forged. The price is
-// that a flood can make the owner wait too. Both are in memory only, so a
-// restart refills them.
+// Each rate limit is kept per caller address (see clientKey), with a looser
+// limit shared by all callers as a backstop against a spread of addresses. All
+// of it is in memory only, so a restart refills it.
 const (
 	maxRegisterBytes = 16 << 10 // whole /register body
 	maxOAuthForm     = 64 << 10 // /login, /authorize and /token bodies
@@ -29,50 +30,158 @@ const (
 	// maxClients caps stored registrations; see makeRoomForClientLocked.
 	maxClients = 200
 
-	registerBurst = 30
-	registerEvery = 10 * time.Second
+	// The shared limits, and the tighter ones for one caller address.
+	registerBurst      = 30
+	registerEvery      = 10 * time.Second
+	registerPerIPBurst = 5
+	registerPerIPEvery = 5 * time.Minute
 
-	passphraseBurst = 10
-	passphraseEvery = 30 * time.Second
+	passphraseBurst      = 10
+	passphraseEvery      = 30 * time.Second
+	passphrasePerIPBurst = 5
+	passphrasePerIPEvery = 5 * time.Minute
+
+	// maxLimiterKeys bounds the addresses one limiter remembers.
+	maxLimiterKeys = 1024
 )
 
-// limiter is a token bucket: it holds up to burst tokens and regains one every
+// bucket is a token bucket: it holds up to burst tokens and regains one every
 // interval.
-type limiter struct {
-	mu     sync.Mutex
-	burst  float64
-	every  time.Duration
+type bucket struct {
 	tokens float64
 	last   time.Time
-	now    func() time.Time // replaced by tests
 }
 
-func newLimiter(burst int, every time.Duration) *limiter {
-	return &limiter{burst: float64(burst), every: every, tokens: float64(burst), now: time.Now}
+type rate struct {
+	burst int
+	every time.Duration
 }
 
-// take spends one token. When none is left it reports how long until there is
-// one.
-func (l *limiter) take() (ok bool, wait time.Duration) {
+func (r rate) full(now time.Time) *bucket {
+	return &bucket{tokens: float64(r.burst), last: now}
+}
+
+func (r rate) refill(b *bucket, now time.Time) {
+	b.tokens = math.Min(float64(r.burst), b.tokens+float64(now.Sub(b.last))/float64(r.every))
+	b.last = now
+}
+
+// wait is how long until b holds a whole token, zero if it does already.
+func (r rate) wait(b *bucket) time.Duration {
+	return max(0, time.Duration((1-b.tokens)*float64(r.every)))
+}
+
+// limiter is a bucket per key plus one shared by all keys. A call spends from
+// both or, when either is empty, from neither: a caller over its own limit
+// cannot drain the shared one.
+//
+// A key is only stored once it has spent a token, so new keys arrive no faster
+// than the shared bucket allows, and a bucket that has refilled is forgotten.
+type limiter struct {
+	mu            sync.Mutex
+	shared, perIP rate
+	all           *bucket
+	keys          map[string]*bucket
+	now           func() time.Time // replaced by tests
+}
+
+func newLimiter(shared, perIP rate) *limiter {
+	return &limiter{shared: shared, perIP: perIP, keys: make(map[string]*bucket), now: time.Now}
+}
+
+// take spends one token for key. When it cannot, it reports how long until it
+// can.
+func (l *limiter) take(key string) (ok bool, wait time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	if !l.last.IsZero() {
-		l.tokens = math.Min(l.burst, l.tokens+float64(now.Sub(l.last))/float64(l.every))
+	if l.all == nil {
+		l.all = l.shared.full(now)
 	}
-	l.last = now
-	if l.tokens < 1 {
-		return false, time.Duration((1 - l.tokens) * float64(l.every))
+	l.shared.refill(l.all, now)
+	b := l.keys[key]
+	known := b != nil
+	if !known {
+		b = l.perIP.full(now)
 	}
-	l.tokens--
+	l.perIP.refill(b, now)
+	if wait = max(l.shared.wait(l.all), l.perIP.wait(b)); wait > 0 {
+		return false, wait
+	}
+	l.all.tokens--
+	b.tokens--
+	if !known {
+		l.makeRoomForKeyLocked(now)
+		l.keys[key] = b
+	}
 	return true, 0
 }
 
 // refund returns a token taken for something that turned out not to count.
-func (l *limiter) refund() {
+func (l *limiter) refund(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.tokens = math.Min(l.burst, l.tokens+1)
+	if l.all != nil {
+		l.all.tokens = math.Min(float64(l.shared.burst), l.all.tokens+1)
+	}
+	if b := l.keys[key]; b != nil {
+		b.tokens++
+		if b.tokens >= float64(l.perIP.burst) {
+			delete(l.keys, key)
+		}
+	}
+}
+
+// makeRoomForKeyLocked forgets refilled buckets, which hold nothing a new one
+// would not, and if the map is still full, the bucket closest to refilled.
+func (l *limiter) makeRoomForKeyLocked(now time.Time) {
+	fullest := ""
+	for key, b := range l.keys {
+		l.perIP.refill(b, now)
+		if b.tokens >= float64(l.perIP.burst) {
+			delete(l.keys, key)
+		} else if fullest == "" || b.tokens > l.keys[fullest].tokens {
+			fullest = key
+		}
+	}
+	if len(l.keys) >= maxLimiterKeys {
+		delete(l.keys, fullest)
+	}
+}
+
+// clientKey is the address the per-caller limits count r against. Each proxy
+// appends the address it was reached from to X-Forwarded-For, so with hops
+// proxy entries of our own at the right, the one before them is the address
+// that reached the first of those proxies, and a caller cannot forge it.
+// Anything further left is whatever the caller sent. A negative hops ignores
+// the header, for a server that callers reach directly.
+//
+// The TCP peer's address is used when the header has too few entries or that
+// entry is not an address. IPv6 addresses are counted by their /64, which one
+// host usually has to itself.
+func clientKey(r *http.Request, hops int) string {
+	if hops >= 0 {
+		// All header lines: a proxy may add its own instead of appending.
+		entries := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		if i := len(entries) - 1 - hops; i >= 0 {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(entries[i])); err == nil {
+				return addrKey(addr)
+			}
+		}
+	}
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return addrKey(ap.Addr())
+	}
+	return r.RemoteAddr
+}
+
+func addrKey(addr netip.Addr) string {
+	addr = addr.Unmap().WithZone("")
+	if addr.Is6() {
+		p, _ := addr.Prefix(64) // cannot fail for an IPv6 address
+		return p.String()
+	}
+	return addr.String()
 }
 
 func setRetryAfter(w http.ResponseWriter, wait time.Duration) {

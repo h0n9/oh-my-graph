@@ -98,6 +98,10 @@ type Config struct {
 	OwnerPassphrase   string
 	ClientsFile       string // optional; persists DCR client registrations across restarts
 	RefreshTokensFile string // optional; persists refresh and access tokens (AES-256-GCM encrypted) across restarts
+
+	// TrustedProxyHops is how many X-Forwarded-For entries, from the right,
+	// belong to our own proxies; see clientKey.
+	TrustedProxyHops int
 }
 
 type client struct {
@@ -220,6 +224,7 @@ type Server struct {
 
 	registerLimit   *limiter // successful /register calls, each a disk write
 	passphraseLimit *limiter // wrong passphrases at /login and /authorize
+	proxyHops       int      // Config.TrustedProxyHops
 
 	// clientsWriteMu orders writes of the clients file, so that the write
 	// itself can happen without mu. Take it before mu, never after.
@@ -249,8 +254,9 @@ func NewServer(cfg Config) *Server {
 	s := &Server{
 		issuer:               strings.TrimRight(cfg.Issuer, "/"),
 		ownerPassphrase:      cfg.OwnerPassphrase,
-		registerLimit:        newLimiter(registerBurst, registerEvery),
-		passphraseLimit:      newLimiter(passphraseBurst, passphraseEvery),
+		proxyHops:            cfg.TrustedProxyHops,
+		registerLimit:        newLimiter(rate{registerBurst, registerEvery}, rate{registerPerIPBurst, registerPerIPEvery}),
+		passphraseLimit:      newLimiter(rate{passphraseBurst, passphraseEvery}, rate{passphrasePerIPBurst, passphrasePerIPEvery}),
 		clientsFile:          cfg.ClientsFile,
 		refreshTokensFile:    cfg.RefreshTokensFile,
 		authorizeTmpl:        template.Must(template.New("authorize").Parse(authorizeHTML)),
@@ -881,8 +887,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		resp["client_secret_expires_at"] = 0
 	}
 
-	if ok, wait := s.registerLimit.take(); !ok {
-		log.Printf("oh-my-graph/auth: register: rejected: rate limited %s", reqMeta(r))
+	key := clientKey(r, s.proxyHops)
+	if ok, wait := s.registerLimit.take(key); !ok {
+		log.Printf("oh-my-graph/auth: register: rejected: rate limited client=%q %s", clip(key), reqMeta(r))
 		setRetryAfter(w, wait)
 		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many registrations, try again later")
 		return
@@ -1187,9 +1194,9 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		correct, wait := s.checkPassphrase(r.PostForm.Get("passphrase"))
+		correct, key, wait := s.checkPassphrase(r, r.PostForm.Get("passphrase"))
 		if wait > 0 {
-			log.Printf("oh-my-graph/auth: authorize POST: rate limited for client_id=%s %s", p.ClientID, reqMeta(r))
+			log.Printf("oh-my-graph/auth: authorize POST: rate limited for client_id=%s client=%q %s", p.ClientID, clip(key), reqMeta(r))
 			setRetryAfter(w, wait)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -1197,7 +1204,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !correct {
-			log.Printf("oh-my-graph/auth: authorize POST: incorrect passphrase for client_id=%s", p.ClientID)
+			log.Printf("oh-my-graph/auth: authorize POST: incorrect passphrase for client_id=%s client=%q %s", p.ClientID, clip(key), reqMeta(r))
 			s.renderAuthorizeForm(w, p, c.Name, "Incorrect passphrase. Try again.")
 			return
 		}
@@ -1278,18 +1285,20 @@ func redirectWithError(w http.ResponseWriter, r *http.Request, redirectURI, stat
 const tooManyAttempts = "Too many wrong passphrases. Wait a little, then try again."
 
 // checkPassphrase compares a submitted passphrase with the owner's, allowing
-// only so many wrong ones (see passphraseLimit). A positive wait means the
-// attempt was not checked at all, right or wrong.
-func (s *Server) checkPassphrase(submitted string) (correct bool, wait time.Duration) {
-	ok, wait := s.passphraseLimit.take() // before comparing, so parallel guesses count
+// only so many wrong ones (see passphraseLimit). key is the address the attempt
+// counts against. A positive wait means it was not checked at all, right or
+// wrong.
+func (s *Server) checkPassphrase(r *http.Request, submitted string) (correct bool, key string, wait time.Duration) {
+	key = clientKey(r, s.proxyHops)
+	ok, wait := s.passphraseLimit.take(key) // before comparing, so parallel guesses count
 	if !ok {
-		return false, wait
+		return false, key, wait
 	}
 	if subtle.ConstantTimeCompare([]byte(submitted), []byte(s.ownerPassphrase)) != 1 {
-		return false, 0
+		return false, key, 0
 	}
-	s.passphraseLimit.refund()
-	return true, 0
+	s.passphraseLimit.refund(key)
+	return true, key, 0
 }
 
 // --- /login ---
@@ -1409,9 +1418,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		next := sanitizeNext(r.PostForm.Get("next"))
 
-		correct, wait := s.checkPassphrase(r.PostForm.Get("passphrase"))
+		correct, key, wait := s.checkPassphrase(r, r.PostForm.Get("passphrase"))
 		if wait > 0 {
-			log.Printf("oh-my-graph/auth: login POST: rate limited %s", reqMeta(r))
+			log.Printf("oh-my-graph/auth: login POST: rate limited client=%q %s", clip(key), reqMeta(r))
 			setRetryAfter(w, wait)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -1419,7 +1428,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !correct {
-			log.Printf("oh-my-graph/auth: login POST: incorrect passphrase")
+			log.Printf("oh-my-graph/auth: login POST: incorrect passphrase client=%q %s", clip(key), reqMeta(r))
 			s.renderLoginForm(w, next, "Incorrect passphrase. Try again.")
 			return
 		}
