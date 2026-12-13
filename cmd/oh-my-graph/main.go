@@ -84,10 +84,7 @@ func main() {
 	mux.Handle("/apple-touch-icon.png", pwaAssets)
 	mux.Handle("/", vizHandler)
 
-	httpSrv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", *port),
-		Handler: mux,
-	}
+	httpSrv := newHTTPServer(fmt.Sprintf(":%d", *port), mux)
 
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -108,6 +105,20 @@ func main() {
 		log.Fatalf("oh-my-graph: %v", err)
 	}
 	<-shutdownDone
+}
+
+// newHTTPServer bounds how long a connection may take, so slow or idle ones
+// cannot pile up. No handler streams, so a write timeout is safe.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Minute,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+	}
 }
 
 func resolveDir(data string) string {
