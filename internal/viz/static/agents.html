@@ -159,7 +159,7 @@ window.addEventListener('pageshow', event => {
   <dl>
     <dt>connected</dt><dd>{{.Connected}}</dd>
     <dt>last used</dt><dd>{{.LastUsed}}</dd>
-    <dt>session expires</dt><dd>{{.Session}}</dd>
+    <dt>refresh token expires</dt><dd>{{.Session}}</dd>
   </dl>
   <div class="actions">
     <button type="button" class="danger" data-revoke="{{.ClientID}}" data-name="{{.Name}}" data-removable="{{.Removable}}">{{if .Removable}}Remove{{else}}Revoke{{end}}</button>
