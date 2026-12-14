@@ -17,7 +17,7 @@ With [`--auth`](setup.md#security-and-authentication), the topic list header sho
 Each card shows:
 
 - **Status**: `active`, `idle Nd` (unused for over 24 hours), `expired`, or `no tokens` (registered but holds no tokens, for example it never finished authorizing).
-- **Connected**, **last used**, and **session expires**. Dates are UTC. *unknown* means the server has no record yet, for older connections or agents that never got tokens.
+- **Connected**, **last used**, and **refresh token expires**. Dates are UTC. *unknown* means the server has no record yet, for older connections or agents that never got tokens.
 
 What you can do:
 

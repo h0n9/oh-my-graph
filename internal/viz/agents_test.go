@@ -84,7 +84,7 @@ func TestAgentsPageListsConnections(t *testing.T) {
 
 	for _, want := range []string{
 		"Claude Code", "active", "ChatGPT", "idle 34d", "Codex", "expired", "(unnamed client)", "no tokens",
-		"113 days ago", "2 minutes ago", "in 89 days", "unknown",
+		"113 days ago", "2 minutes ago", "in 89 days", "unknown", "<dt>refresh token expires</dt>",
 		`data-revoke="c-active"`, `data-removable="false"`, `data-revoke="c-old"`, `data-removable="true"`,
 		`action="/agents/prune"`, `action="/agents/revoke"`, "2 inactive",
 	} {
