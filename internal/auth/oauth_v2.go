@@ -871,6 +871,7 @@ const authorizeHTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<link rel="icon" href="/favicon.ico" sizes="any">
 <title>Authorize — oh-my-graph</title>
 <style>
   :root {
@@ -974,6 +975,7 @@ const authorizeSuccessHTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<link rel="icon" href="/favicon.ico" sizes="any">
 <meta http-equiv="refresh" content="1.5;url={{.RedirectURL}}">
 <title>Authorized — oh-my-graph</title>
 <style>
@@ -1238,6 +1240,7 @@ const loginHTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<link rel="icon" href="/favicon.ico" sizes="any">
 <title>oh-my-graph</title>
 <style>
   :root {

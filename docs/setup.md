@@ -74,6 +74,7 @@ Run the binary to choose a port or data directory.
 oh-my-graph                  # listens on :7780, data at ~/.oh-my-graph
 oh-my-graph --port 8080      # custom port
 oh-my-graph --data /var/omg  # custom data directory
+oh-my-graph --favicon ./my.ico  # custom /favicon.ico (ICO, PNG or SVG)
 ```
 
 The server loads each topic graph into memory on first access and flushes writes to disk asynchronously. Multiple agents may connect concurrently.
