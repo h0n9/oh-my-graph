@@ -21,6 +21,10 @@ import (
 // Version is set at build time via -ldflags "-X main.Version=<tag>".
 var Version = "dev"
 
+// maxFaviconBytes caps --favicon: the file is held in memory and served to
+// unauthenticated clients, so it must stay small.
+const maxFaviconBytes = 1 << 20
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "version" {
 		fmt.Println(Version)
@@ -35,6 +39,11 @@ func main() {
 
 	var vizOpts []viz.Option
 	if *faviconPath != "" {
+		if fi, err := os.Stat(*faviconPath); err != nil {
+			log.Fatalf("oh-my-graph: read --favicon: %v", err)
+		} else if fi.Size() > maxFaviconBytes {
+			log.Fatalf("oh-my-graph: --favicon %s is %d bytes, over the %d byte limit", *faviconPath, fi.Size(), maxFaviconBytes)
+		}
 		icon, err := os.ReadFile(*faviconPath)
 		if err != nil {
 			log.Fatalf("oh-my-graph: read --favicon: %v", err)
