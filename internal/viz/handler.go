@@ -1,12 +1,14 @@
 package viz
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
 	"html/template"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/h0n9/oh-my-graph/internal/graph"
@@ -39,6 +41,7 @@ type Handler struct {
 	manager *graph.Manager
 	csrf    *http.CrossOriginProtection
 	agents  AgentManager // nil unless enabled with WithAgents
+	favicon []byte       // nil: serve the embedded default (see WithFavicon)
 	now     func() time.Time
 }
 
@@ -51,7 +54,7 @@ func NewHandler(mgr *graph.Manager, opts ...Option) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if servePWAAsset(w, r) {
+	if h.servePWAAsset(w, r) {
 		return
 	}
 	switch r.URL.Path {
@@ -80,10 +83,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// faviconCacheControl lets browsers and proxies keep the icon for a day. It
+// is deliberately not "immutable": the URL is fixed, so a deployer who swaps
+// the file (or upgrades the binary) must see the change within a day.
+const faviconCacheControl = "public, max-age=86400"
+
 // servePWAAsset serves the PWA manifest and icon files, or reports false if
 // the request path isn't one of them.
-func servePWAAsset(w http.ResponseWriter, r *http.Request) bool {
+func (h *Handler) servePWAAsset(w http.ResponseWriter, r *http.Request) bool {
 	switch r.URL.Path {
+	case "/favicon.ico":
+		h.serveFavicon(w, r)
 	case "/manifest.json":
 		w.Header().Set("Content-Type", "application/manifest+json")
 		http.ServeFileFS(w, r, staticFS, "static/manifest.json")
@@ -99,16 +109,57 @@ func servePWAAsset(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// PWAAssets returns a handler for the PWA manifest and icon files alone.
-// It's meant to be mounted outside of any owner-session wrapping applied to
-// the rest of the viz UI: Safari's "Add to Home Screen" flow fetches these
-// in the background without attaching interactively-entered credentials,
-// so gating them the same way the graph pages are gated silently breaks
-// the install icon. They carry no graph data -- just app name, theme
-// colors, and a generic icon -- so exposing them is safe.
-func PWAAssets() http.Handler {
+// serveFavicon answers GET/HEAD for /favicon.ico with the embedded default
+// icon, or the deployer's file when WithFavicon was given. The Content-Type
+// is sniffed from the bytes, so an override may be ICO, PNG or SVG.
+func (h *Handler) serveFavicon(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", faviconCacheControl)
+	if h.favicon != nil {
+		w.Header().Set("Content-Type", faviconContentType(h.favicon))
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(h.favicon))
+		return
+	}
+	w.Header().Set("Content-Type", "image/x-icon")
+	http.ServeFileFS(w, r, staticFS, "static/favicon.ico")
+}
+
+// faviconContentType picks a Content-Type for icon bytes. http.DetectContentType
+// knows ICO and PNG; SVG is text, so it is recognised by its <svg element.
+func faviconContentType(b []byte) string {
+	head := b
+	if len(head) > 1024 {
+		head = head[:1024]
+	}
+	if bytes.Contains(head, []byte("<svg")) {
+		return "image/svg+xml"
+	}
+	if ct := http.DetectContentType(b); strings.HasPrefix(ct, "image/") {
+		return ct
+	}
+	return "image/x-icon"
+}
+
+// PWAAssets returns a handler for the favicon and the PWA manifest and icon
+// files alone. It's meant to be mounted outside of any owner-session wrapping
+// applied to the rest of the viz UI: Safari's "Add to Home Screen" flow fetches
+// these in the background without attaching interactively-entered credentials,
+// and browsers fetch /favicon.ico before any login, so gating them the same
+// way the graph pages are gated silently breaks the icons. They carry no graph
+// data -- just app name, theme colors, and a generic icon -- so exposing them
+// is safe. Pass the same options as NewHandler so a WithFavicon override
+// applies here too.
+func PWAAssets(opts ...Option) http.Handler {
+	h := &Handler{}
+	for _, opt := range opts {
+		opt(h)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !servePWAAsset(w, r) {
+		if !h.servePWAAsset(w, r) {
 			http.NotFound(w, r)
 		}
 	})

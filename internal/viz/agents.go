@@ -25,6 +25,17 @@ type AgentManager interface {
 // Option configures a Handler.
 type Option func(*Handler)
 
+// WithFavicon replaces the embedded default /favicon.ico with data (ICO, PNG
+// or SVG; the Content-Type is detected from the bytes). Empty data keeps the
+// default.
+func WithFavicon(data []byte) Option {
+	return func(h *Handler) {
+		if len(data) > 0 {
+			h.favicon = data
+		}
+	}
+}
+
 // WithAgents enables the Connected Agents page (/agents, /agents/revoke,
 // /agents/prune) and the link to it from the topics page. Without it those
 // routes return 404.
